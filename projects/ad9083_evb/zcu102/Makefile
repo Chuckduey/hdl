@@ -7,6 +7,9 @@
 PROJECT_NAME := ad9083_evb_zcu102
 
 M_DEPS += ../common/ad9083_evb_bd.tcl
+M_DEPS += sfp_10g_ptp_bd.tcl
+M_DEPS += sfp10g_ptp_tx_glue.v
+M_DEPS += sfp10g_ptp_rx_glue.v
 M_DEPS += ../../scripts/adi_pd.tcl
 M_DEPS += ../../common/zcu102/zcu102_system_constr.xdc
 M_DEPS += ../../common/zcu102/zcu102_system_bd.tcl

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Overlay #2 of 2: turn on IEEE-1588 hardware time stamping for the SFP0
+ * ethernet node created by sfp10g.dtso.  Apply it AFTER sfp10g.dtbo:
+ *
+ *   dtc -@ -I dts -O dtb -o sfp10g_ptp.dtbo sfp10g_ptp.dtso
+ *   fdtoverlay -i system.dtb -o system_sfp_ptp.dtb sfp10g.dtbo sfp10g_ptp.dtbo
+ *
+ * Needs a kernel with CONFIG_XILINX_AXI_EMAC_HWTSTAMP and
+ * CONFIG_PTP_1588_CLOCK_XILINX.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target = <&axi_sfp_eth>;
+		__overlay__ {
+			xlnx,eth-hasptp;
+			axififo-connected = <&axi_sfp_txts_fifo>;
+			xlnx,rxtsfifo = <&axi_sfp_rxts_fifo>;
+			ptp-hardware-clock = <&axi_sfp_ptp_timer>;
+		};
+	};
+};

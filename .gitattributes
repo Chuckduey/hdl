@@ -13,3 +13,24 @@
 *.qsys text
 *.xise text
 Makefile text
+
+# ===== added for cross-platform (Windows PC / Ubuntu) work =====
+# These must be LF on every machine or Linux tools choke
+*.sh      text eol=lf
+*.py      text eol=lf
+*.patch   text eol=lf
+*.dts     text eol=lf
+*.dtso    text eol=lf
+*.dtsi    text eol=lf
+*.mk      text eol=lf
+*.md      text eol=lf
+*.bif     text eol=lf
+*.pl      text eol=lf
+# binaries: never touch
+*.dtb     binary
+*.dtbo    binary
+*.bit     binary
+*.xsa     binary
+*.elf     binary
+*.BIN     binary
+*.bin     binary

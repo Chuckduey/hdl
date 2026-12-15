@@ -1,5 +1,7 @@
 source $ad_hdl_dir/projects/common/zcu102/zcu102_system_bd.tcl
 source ../common/ad9083_evb_bd.tcl
+# SFP0 10GbE + IEEE 1588
+source sfp_10g_ptp_bd.tcl
 source $ad_hdl_dir/projects/scripts/adi_pd.tcl
 
 set mem_init_sys_path [get_env_param ADI_PROJECT_DIR ""]mem_init_sys.txt;

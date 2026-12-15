@@ -61,7 +61,16 @@ module system_top (
   inout                   spi_sdio,
   output                  spi_csn_clk,
   output                  spi_csn_adc,
-  output                  spi_clk
+  output                  spi_clk,
+
+  // SFP0 10GbE (GTH quad 230)
+  input                   sfp0_gt_ref_clk_clk_p,
+  input                   sfp0_gt_ref_clk_clk_n,
+  output                  sfp0_gt_gtx_p,
+  output                  sfp0_gt_gtx_n,
+  input                   sfp0_gt_grx_p,
+  input                   sfp0_gt_grx_n,
+  output                  sfp0_tx_disable
 );
 
   // internal signals
@@ -96,6 +105,9 @@ module system_top (
   assign spi_clk = spi0_clk;
   assign spi_mosi = spi0_mosi;
   assign spi0_miso = spi_miso;
+
+  // SFP0_TX_DISABLE is inverted on the ZCU102: HIGH enables the transmitter
+  assign sfp0_tx_disable = 1'b1;
 
   // instantiations
 
@@ -172,6 +184,12 @@ module system_top (
     .spi1_csn (),
     .spi1_miso (),
     .spi1_mosi (),
-    .spi1_sclk ());
+    .spi1_sclk (),
+    .sfp0_gt_ref_clk_clk_p (sfp0_gt_ref_clk_clk_p),
+    .sfp0_gt_ref_clk_clk_n (sfp0_gt_ref_clk_clk_n),
+    .sfp0_gt_gtx_p (sfp0_gt_gtx_p),
+    .sfp0_gt_gtx_n (sfp0_gt_gtx_n),
+    .sfp0_gt_grx_p (sfp0_gt_grx_p),
+    .sfp0_gt_grx_n (sfp0_gt_grx_n));
 
 endmodule

@@ -1,0 +1,105 @@
+From d1c02d78bfc5ccbb4570f617319e0f5dfaa6b419 Mon Sep 17 00:00:00 2001
+From: ZCU102 PTP <zcu102-ptp@example.invalid>
+Date: Thu, 10 Dec 2026 13:15:30 -0700
+Subject: [PATCH 1/2] ptp_xilinx: program port timer period from DT
+ (xlnx,port-period-ps)
+
+The Xilinx PTP timer syncer port timers run on the Ethernet MAC clock
+(e.g. 156.25 MHz = 6.4 ns), not on ts_clk (250 MHz = 4 ns).  The driver
+wrote the ts_clk period into the TX/RX port period registers, so the port
+timers ran slow (x0.625) and every hardware timestamp was wrong.  Add the
+optional property xlnx,port-period-ps (default 4000 = old behaviour) and use
+it for the port timers, including adjfine in system+port mode.
+---
+ drivers/ptp/ptp_xilinx.c       | 33 +++++++++++++++++++++++++++++----
+ include/linux/ptp/ptp_xilinx.h |  1 +
+ 2 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/ptp/ptp_xilinx.c b/drivers/ptp/ptp_xilinx.c
+index ce3ae86..ede6ea9 100644
+--- a/drivers/ptp/ptp_xilinx.c
++++ b/drivers/ptp/ptp_xilinx.c
+@@ -13,6 +13,7 @@
+ #include <linux/io.h>
+ #include <linux/irq.h>
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/ptp_clock_kernel.h>
+ #include <linux/platform_device.h>
+@@ -208,16 +209,21 @@ static int xlnx_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
+ 	struct xlnx_ptp_timer *timer = container_of(ptp, struct xlnx_ptp_timer,
+ 					ptp_clock_info);
+ 	bool neg_adj = false;
+-	u64 adj;
++	u64 adj, base;
+ 
+ 	if (scaled_ppm < 0) {
+ 		neg_adj = true;
+ 		scaled_ppm = -scaled_ppm;
+ 	}
+ 
+-	adj = mul_u64_u32_div(timer->incr, scaled_ppm, USEC_PER_SEC);
++	/*
++	 * System timer: nominal period is 'incr' (ts_clk, 4 ns).
++	 * Port timers (system+port mode): nominal period is 'port_incr'.
++	 */
++	base = timer->use_sys_timer_only ? timer->incr : timer->port_incr;
++	adj = mul_u64_u32_div(base, scaled_ppm, USEC_PER_SEC);
+ 	adj >>= PPM_FRACTION; /* remove fractions */
+-	adj = neg_adj ? (timer->incr - adj) : (timer->incr + adj);
++	adj = neg_adj ? (base - adj) : (base + adj);
+ 
+ 	if (timer->use_sys_timer_only)
+ 		xlnx_tod_period_write(timer, adj);
+@@ -391,6 +397,7 @@ static int xlnx_ptp_timer_probe(struct platform_device *pdev)
+ 	int err = 0;
+ 	struct timespec64 ts, tsp;
+ 	u32 nsec, sech, secl;
++	u32 port_period_ps = 0;
+ 
+ 	if (of_device_is_compatible(pdev->dev.of_node, "xlnx,timer-syncer-1588-1.0")) {
+ 		dev_err(&pdev->dev, "This Beta version is no longer supported. Please upgrade to 2.0 IP version and use xlnx,timer-syncer-1588-2.0 compatible string\n");
+@@ -461,8 +468,26 @@ static int xlnx_ptp_timer_probe(struct platform_device *pdev)
+ 	 * so that the initial LOAD triggers everything together.
+ 	 */
+ 	timer->incr = ((u64)XPTPTIMER_CLOCK_PERIOD << XPTPTIMER_PERIOD_SHIFT);
++
++	/*
++	 * The port timers run on the MAC clock (e.g. 156.25 MHz = 6.4 ns for a
++	 * 10G 64-bit MAC), NOT on the 250 MHz ts_clk.  Writing the ts_clk
++	 * period (4 ns) into the port timers makes them run slow (x0.625 on a
++	 * 156.25 MHz MAC) and every hardware timestamp wrong.  The period is
++	 * Q16.48 ns, taken from the optional DT property xlnx,port-period-ps
++	 * (6400 for 156.25 MHz); default keeps the old behaviour (4000 ps).
++	 */
++	err = of_property_read_u32(pdev->dev.of_node, "xlnx,port-period-ps",
++				   &port_period_ps);
++	if (err || !port_period_ps || port_period_ps > 100000)
++		port_period_ps = XPTPTIMER_CLOCK_PERIOD * 1000;
++	timer->port_incr = div_u64((u64)port_period_ps << XPTPTIMER_PERIOD_SHIFT,
++				   1000);
++	dev_info(&pdev->dev, "system timer period 0x%llx, port timer period %u ps (0x%llx)\n",
++		 timer->incr, port_period_ps, timer->port_incr);
++
+ 	xlnx_tod_period_write(timer, timer->incr);
+-	xlnx_port_period_write(timer, timer->incr);
++	xlnx_port_period_write(timer, timer->port_incr);
+ 
+ 	/* Initialize current time */
+ 	ts = ns_to_timespec64(ktime_to_ns(ktime_get_real()));
+diff --git a/include/linux/ptp/ptp_xilinx.h b/include/linux/ptp/ptp_xilinx.h
+index eada146..f346403 100644
+--- a/include/linux/ptp/ptp_xilinx.h
++++ b/include/linux/ptp/ptp_xilinx.h
+@@ -17,6 +17,7 @@ struct xlnx_ptp_timer {
+ 	struct ptp_clock_info	ptp_clock_info;
+ 	spinlock_t		reg_lock; /* For reg access */
+ 	u64			incr;
++	u64			port_incr;
+ 	s64			timeoffset;
+ 	s32			static_delay;
+ 	int			phc_index;
+-- 
+2.47.1.windows.2
+

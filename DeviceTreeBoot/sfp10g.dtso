@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ZCU102 + AD9083-EBZ : SFP0 10GbE (xxv_ethernet) + IEEE-1588 timer
+ *
+ * Overlay #1 of 2  (this one = link / data path only, no PTP properties).
+ * Overlay #2 (sfp10g_ptp.dtso) adds the PTP properties to the ethernet node.
+ *
+ * Matches the Vivado block design in
+ *   projects/ad9083_evb/zcu102/sfp_10g_ptp_bd.tcl
+ *
+ *   address (PS view)   block                               IRQ (SPI)
+ *   0x84B00000          xxv_ethernet_0 (10G MAC, BASE-R)    -
+ *   0x84B10000          ptp_1588_timer_syncer               -   (tod_intr not wired)
+ *   0x84B20000          axi_sfp_txts_fifo (TX ctl/timestamp) -   (polled by driver)
+ *   0x84B30000          axi_sfp_rxts_fifo (RX timestamp)    -   (polled by driver)
+ *   0x9C420000          axi_sfp_dma (AXI DMA, SG mode)      110 mm2s, 111 s2mm
+ *
+ * Clocks (all from the PS or the GT):
+ *   s_axi_aclk / dclk : pl_clk0 = zynqmp_clk 71 (100 MHz)
+ *   rx_core_clk       : tx_clk_out of the GT, 156.25 MHz (not a PS clock, so a
+ *                       fixed-clock is used so the driver has something to enable)
+ *
+ * Build:
+ *   dtc -@ -I dts -O dtb -o sfp10g.dtbo sfp10g.dtso
+ *   fdtoverlay -i system.dtb -o system_sfp.dtb sfp10g.dtbo [sfp10g_ptp.dtbo]
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	/* fixed 156.25 MHz clock node (clock@1 already exists in the base DT) */
+	fragment@0 {
+		target-path = "/clocks";
+		__overlay__ {
+			sfp_core_fixed_clk: clock@2 {
+				compatible = "fixed-clock";
+				#clock-cells = <0>;
+				clock-frequency = <156250000>;
+				clock-output-names = "sfp_core_clk";
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&fpga_axi>;
+		__overlay__ {
+			/*
+			 * AXI DMA. NOTE: "xlnx,eth-dma" is intentionally NOT the
+			 * dmaengine compatible; the axienet driver drives this block
+			 * itself, a dmaengine driver must not bind to it.
+			 */
+			axi_sfp_dma: dma@9c420000 {
+				compatible = "xlnx,eth-dma";
+				reg = <0x9c420000 0x10000>;
+				interrupts = <0 110 4>, <0 111 4>;	/* mm2s, s2mm */
+				xlnx,addrwidth = <32>;
+				/*
+				 * xlnx,include-dre is deliberately NOT set. The DMA does have
+				 * DRE, but with DRE the driver sends a skb header and its page
+				 * fragments as separate buffer descriptors, and the AXI DMA
+				 * then emits a partial TKEEP in the middle of the frame. The
+				 * 10G MAC needs a contiguous TKEEP except on the last beat.
+				 * Without this property the driver copies such frames into one
+				 * linear buffer first (one descriptor per frame).
+				 */
+			};
+
+			/* TX control words / TX timestamps (axififo-connected) */
+			axi_sfp_txts_fifo: axi-fifo-mm-s@84b20000 {
+				compatible = "xlnx,axi-fifo-mm-s-4.2";
+				reg = <0x84b20000 0x10000>;
+			};
+
+			/* RX timestamps (xlnx,rxtsfifo) */
+			axi_sfp_rxts_fifo: axi-fifo-mm-s@84b30000 {
+				compatible = "xlnx,axi-fifo-mm-s-4.2";
+				reg = <0x84b30000 0x10000>;
+			};
+
+			/* IEEE-1588 timer / syncer (PHC) */
+			axi_sfp_ptp_timer: ptp-timer@84b10000 {
+				compatible = "xlnx,timer-syncer-1588-2.0";
+				reg = <0x84b10000 0x10000>;
+				/*
+				 * IP is built as CORE_MODE = Timer_Syncer with
+				 * CORE_CONFIGURATION = 1: only the system timer is
+				 * adjusted, the port timers are continuously re-synced
+				 * to it by the hardware.
+				 */
+				xlnx,has-timer-syncer;
+				/*
+				 * Period of the port (MAC) clock in picoseconds:
+				 * 156.25 MHz = 6400 ps. Needs kernel patch 0001;
+				 * without it the driver wrongly programs 4 ns.
+				 */
+				xlnx,port-period-ps = <6400>;
+			};
+
+			axi_sfp_eth: ethernet@84b00000 {
+				compatible = "xlnx,xxv-ethernet-1.0";
+				reg = <0x84b00000 0x10000>;
+				clocks = <&zynqmp_clk 71>, <&sfp_core_fixed_clk>, <&zynqmp_clk 71>;
+				clock-names = "s_axi_aclk", "rx_core_clk", "dclk";
+				phy-mode = "10gbase-r";
+				/* no PHY node: link state comes from the MAC's PCS status */
+				managed = "in-band-status";
+				local-mac-address = [02 0a 35 10 90 83];
+				xlnx,rxmem = <0x4000>;
+				axistream-connected = <&axi_sfp_dma>;
+				/* the dma node carries no xlnx,channel-ids -> single queue */
+			};
+		};
+	};
+};

@@ -104,3 +104,37 @@ tmp-clearbox
 *.bin
 .qsys_edit
 
+
+# ===== ZCU102 / AD9083 10G PTP work (added for the private git server) =====
+# Build products: regenerate them, do not version them
+*.bit
+*.elf
+*.tgz
+*.tar
+*.tar.gz
+*.dtbo
+*.dtb
+*.pyc
+__pycache__/
+*.swp
+*~
+.vscode/
+.cursor/
+# Boot-image / bootgen work folders (BOOT.BIN, psu_init, xsct workspace)
+bootgen_new/
+bootgen_v2/
+bootgen_sysfiles/
+ws/
+# Linux kernel build tree, if you ever build inside this repo
+linux/
+linux-*/
+# Vivado leftovers in the repo root
+/vivado*.jou
+/vivado*.log
+/vivado*.str
+# Decompiled / captured device trees are reference material, not sources
+DeviceTreeBoot/running.dts
+DeviceTreeBoot/system.dts
+DeviceTreeBoot/zcu102-ad9083.dts
+# ...but keep the STOCK device tree: every overlay build starts from it
+!DeviceTreeBoot/stock_system.dtb

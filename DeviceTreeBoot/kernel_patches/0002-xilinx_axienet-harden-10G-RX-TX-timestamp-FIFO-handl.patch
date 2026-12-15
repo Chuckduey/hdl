@@ -1,0 +1,120 @@
+From 4ccf3cb14f1baf1fb23f9042974f8d9b1fca821d Mon Sep 17 00:00:00 2001
+From: ZCU102 PTP <zcu102-ptp@example.invalid>
+Date: Thu, 10 Dec 2026 13:16:32 -0700
+Subject: [PATCH 2/2] xilinx_axienet: harden 10G RX/TX timestamp FIFO handling
+
+- never busy-wait up to 1 s in softirq/IRQ context (RX: 100 us, TX: 100 us)
+- require exactly one 12-byte {ns, sec, 0} record per frame
+- validate the record (pad == 0, ns < 1e9); on garbage drop it and resync
+  the RX timestamp FIFO (rate limited) instead of delivering a wrong stamp
+- rate limit the error messages
+---
+ .../net/ethernet/xilinx/xilinx_axienet_main.c | 55 +++++++++++++++----
+ 1 file changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/ethernet/xilinx/xilinx_axienet_main.c b/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
+index 2b69f35..c114176 100644
+--- a/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
++++ b/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
+@@ -76,6 +76,8 @@
+ #define MRMAC_TS_HEADER_LEN	16
+ #define MRMAC_TS_HEADER_WORDS	(MRMAC_TS_HEADER_LEN / 4)
+ #define NS_PER_SEC              1000000000ULL /* Nanoseconds per second */
++/* RX timestamp record from the 10G PL glue: {ns, sec[31:0], 0} = 3 words */
++#define AXIENET_RXTS_REC_BYTES	12
+ 
+ #define	DELAY_1MS	1	/* 1 msecs delay*/
+ 
+@@ -1215,9 +1217,10 @@ void axienet_tx_hwtstamp(struct axienet_local *lp,
+ 	/* If FIFO is configured in cut through Mode we will get Rx complete
+ 	 * interrupt even one byte is there in the fifo wait for the full packet
+ 	 */
++	/* Called from the TX completion path: bounded wait only (was 1 s) */
+ 	err = readl_poll_timeout_atomic(lp->tx_ts_regs + XAXIFIFO_TXTS_RLR, val,
+ 					((val & XAXIFIFO_TXTS_RXFD_MASK) >=
+-					len), 0, 1000000);
++					len), 1, 100);
+ 	if (err) {
+ 		netdev_err(lp->ndev, "%s: Didn't get the full timestamp packet",
+ 			   __func__);
+@@ -1292,14 +1295,16 @@ static inline bool is_ptp_os_pdelay_req(struct sk_buff *skb,
+ static void axienet_rx_hwtstamp(struct axienet_local *lp,
+ 				struct sk_buff *skb)
+ {
+-	u32 sec = 0, nsec = 0, val;
++	static unsigned long last_flush;
++	u32 sec = 0, nsec = 0, pad, val, len, n;
+ 	u64 time64;
+ 	int err = 0;
+ 	struct skb_shared_hwtstamps *shhwtstamps = skb_hwtstamps(skb);
+ 
+ 	val = axienet_rxts_ior(lp, XAXIFIFO_TXTS_ISR);
+ 	if (unlikely(!(val & XAXIFIFO_TXTS_INT_RC_MASK))) {
+-		dev_info(lp->dev, "Did't get FIFO rx interrupt %d\n", val);
++		dev_info_ratelimited(lp->dev,
++				     "Did't get FIFO rx interrupt %d\n", val);
+ 		return;
+ 	}
+ 
+@@ -1307,21 +1312,51 @@ static void axienet_rx_hwtstamp(struct axienet_local *lp,
+ 	if (!val)
+ 		return;
+ 
+-	/* If FIFO is configured in cut through Mode we will get Rx complete
+-	 * interrupt even one byte is there in the fifo wait for the full packet
++	/*
++	 * The record is written by the PL glue in one burst, so it is complete
++	 * within a few clocks.  This runs in NAPI/softirq context: never
++	 * busy-wait for long (the original code spun for up to 1 s per frame,
++	 * which starves the CPU and trips the soft-lockup watchdog when the
++	 * FIFO holds a partial record).
+ 	 */
+ 	err = readl_poll_timeout_atomic(lp->rx_ts_regs + XAXIFIFO_TXTS_RLR, val,
+-					((val & XAXIFIFO_TXTS_RXFD_MASK) >= 12),
+-					0, 1000000);
++					((val & XAXIFIFO_TXTS_RXFD_MASK) >=
++					 AXIENET_RXTS_REC_BYTES), 1, 100);
+ 	if (err) {
+-		netdev_err(lp->ndev, "%s: Didn't get the full timestamp packet",
+-			   __func__);
++		net_err_ratelimited("%s: %s: incomplete RX timestamp record\n",
++				    netdev_name(lp->ndev), __func__);
++		return;
++	}
++
++	/* Exactly one 3-word record per frame; anything else is out of step */
++	len = val & XAXIFIFO_TXTS_RXFD_MASK;
++	if (len != AXIENET_RXTS_REC_BYTES) {
++		n = min_t(u32, len / 4, 64);
++		while (n--)
++			axienet_rxts_ior(lp, XAXIFIFO_TXTS_RXFD);
++		net_err_ratelimited("%s: %s: bad RX timestamp record length %u, dropped\n",
++				    netdev_name(lp->ndev), __func__, len);
+ 		return;
+ 	}
+ 
+ 	nsec = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RXFD);
+ 	sec  = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RXFD);
+-	val = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RXFD);
++	pad  = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RXFD);
++
++	/* record layout is {ns, sec, 0}: anything else = FIFO out of step */
++	if (pad || nsec >= NSEC_PER_SEC) {
++		net_err_ratelimited("%s: %s: bad RX timestamp record %08x %08x %08x, resync\n",
++				    netdev_name(lp->ndev), __func__,
++				    nsec, sec, pad);
++		if (time_after(jiffies, last_flush + HZ)) {
++			last_flush = jiffies;
++			axienet_rxts_iow(lp, XAXIFIFO_TXTS_RDFR,
++					 XAXIFIFO_TXTS_RESET_MASK);
++			axienet_rxts_iow(lp, XAXIFIFO_TXTS_SRR,
++					 XAXIFIFO_TXTS_RESET_MASK);
++		}
++		return;
++	}
+ 
+ 	if (is_ptp_os_pdelay_req(skb, lp)) {
+ 		/* Need to save PDelay resp RX time for HW 1 step
+-- 
+2.47.1.windows.2
+
