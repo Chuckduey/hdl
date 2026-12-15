@@ -51,6 +51,7 @@ All paths are relative to the repo root (`C:\fpga_work\ADI_HDL`, on Linux wherev
 | `projects/ad9083_evb/zcu102/sfp10g_ptp_rx_glue.v` | Comments only (documents the clock domain). The logic is unchanged |
 | `DeviceTreeBoot/sfp10g.dtso` | Adds `xlnx,port-period-ps = <6400>;` to the PTP timer node |
 | `DeviceTreeBoot/kernel_patches/0001-...patch` | `ptp_xilinx.c`: port timers get their own period (from the new DT property) instead of the 4 ns of the 250 MHz timer clock |
+| `DeviceTreeBoot/kernel_patches/0003-...patch` | `xilinx_axienet_main.c/.h`: self-healing RX timestamp FIFO. A frame the MAC timestamps but never delivers leaves one stale record behind, and every later frame then gets an older frame's timestamp (measured: 170 stale records = 3-5 s error, growing for hours). After 5 ms of RX idle the FIFO is reset, so any stale record is dropped |
 | `DeviceTreeBoot/kernel_patches/0002-...patch` | `xilinx_axienet_main.c`: bounded (100 us) polling instead of up to 1 s; exactly one 12-byte record per frame; a record is validated (pad word 0, ns < 1e9) and the FIFO is re-synchronised instead of delivering a wrong timestamp; rate-limited error messages |
 | `ZCU102-PTP/ptp_regs.py`, `fifo_dump.py` | Register reads now use real 32-bit accesses (the old 4-byte slice read twice on aarch64 and *popped two FIFO words per read*) |
 | `ZCU102-PTP/soak_logger.py` | New. One-line-per-30-s health log that survives a crash |
@@ -295,6 +296,7 @@ git checkout 4b2e305bc4964aedcb2fc9f4eadf2fe4046f3b82
 P=~/ADI_HDL/DeviceTreeBoot/kernel_patches
 git apply --check $P/0001-*.patch  &&  git apply $P/0001-*.patch
 git apply --check $P/0002-*.patch  &&  git apply $P/0002-*.patch
+git apply --check $P/0003-*.patch  &&  git apply $P/0003-*.patch      # RX timestamp FIFO self-healing
 git status --short            # should show 3 modified files: ptp_xilinx.c, ptp_xilinx.h, xilinx_axienet_main.c
 ```
 
@@ -421,6 +423,13 @@ sudo python3 hwts_check.py rx --port 9999
 a value of `hw=` that has a normal seconds.nanoseconds form and `phc-hw` is **small, positive and
 steady**: a few hundred microseconds up to a few milliseconds (it includes the time the packet
 waited in Linux), not 13 s and not 1.79e9. No more `hw=954361309.000000000` style values.
+
+**Judge it after the board has been up for hours, with normal background traffic, not only right after
+boot.** A freshly reset FIFO always looks perfect (`phc-hw` about 130 us); the bug that patch 0003 fixes
+(stale records after lost frames) only shows up over time as `phc-hw` growing to seconds. Check the
+`RDFO` value with `sudo python3 fifo_dump.py watch`: it must return to 0 when the link is quiet, and
+`dmesg | grep "RX timestamp FIFO resync"` tells you how often a stale record had to be dropped (a few per
+hour is fine; a steady stream means frames are being lost between the MAC and the DMA).
 
 ### F5. PTP itself
 

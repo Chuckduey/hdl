@@ -1,0 +1,157 @@
+From 6b31ef3684c752349f5b814cd70d3d62c9124bf9 Mon Sep 17 00:00:00 2001
+From: ZCU102 PTP <zcu102-ptp@example.invalid>
+Date: Tue, 15 Dec 2026 15:36:59 -0700
+Subject: [PATCH] xilinx_axienet: self-heal stale 10G RX timestamp FIFO records
+ after RX goes idle
+
+The PL pushes one RX timestamp record per received frame and the driver pops one
+per completed frame. A frame that is timestamped but never reaches a DMA buffer
+leaves one record too many in the FIFO; from then on every frame carries the
+timestamp of an earlier frame (measured: 170 stale records = 3-5 s of error,
+growing over hours), and it never recovers on its own.
+
+Arm a 5 ms idle timer at the end of every RX NAPI poll. When it fires, no frame
+completed for 5 ms, so anything left in the FIFO is stale: reset the FIFO.
+Pops are serialised against the reset with a spinlock.
+---
+ drivers/net/ethernet/xilinx/xilinx_axienet.h  |  4 +
+ .../net/ethernet/xilinx/xilinx_axienet_main.c | 73 ++++++++++++++++++-
+ 2 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/xilinx/xilinx_axienet.h b/drivers/net/ethernet/xilinx/xilinx_axienet.h
+index f9a7e79..4372274 100644
+--- a/drivers/net/ethernet/xilinx/xilinx_axienet.h
++++ b/drivers/net/ethernet/xilinx/xilinx_axienet.h
+@@ -989,6 +989,8 @@ struct skbuf_dma_descriptor {
+  * @rx_ts_regs:	  Base address for the rx axififo device address space.
+  * @tstamp_config: Hardware timestamp config structure.
+  * @tx_ptpheader: Stores the tx ptp header.
++ * @rxts_resync_timer: Idle timer that drops stale RX timestamp FIFO records.
++ * @rxts_lock: Serialises RX timestamp FIFO pops against the resync reset.
+  * @aclk: AXI4-Lite clock for ethernet and dma.
+  * @eth_sclk: AXI4-Stream interface clock.
+  * @eth_refclk: Stable clock used by signal delay primitives and transceivers.
+@@ -1103,6 +1105,8 @@ struct axienet_local {
+ 	void __iomem *rx_ts_regs;
+ 	struct hwtstamp_config tstamp_config;
+ 	u8 *tx_ptpheader;
++	struct timer_list rxts_resync_timer; /* drops stale RX ts FIFO records */
++	spinlock_t rxts_lock;		/* RX ts FIFO pops vs. resync reset */
+ #endif
+ 	struct clk *aclk;
+ 	struct clk *eth_sclk;
+diff --git a/drivers/net/ethernet/xilinx/xilinx_axienet_main.c b/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
+index c114176..972e95a 100644
+--- a/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
++++ b/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
+@@ -1292,8 +1292,8 @@ static inline bool is_ptp_os_pdelay_req(struct sk_buff *skb,
+  *
+  * Return:	None.
+  */
+-static void axienet_rx_hwtstamp(struct axienet_local *lp,
+-				struct sk_buff *skb)
++static void __axienet_rx_hwtstamp(struct axienet_local *lp,
++				  struct sk_buff *skb)
+ {
+ 	static unsigned long last_flush;
+ 	u32 sec = 0, nsec = 0, pad, val, len, n;
+@@ -1372,6 +1372,64 @@ static void axienet_rx_hwtstamp(struct axienet_local *lp,
+ 		shhwtstamps->hwtstamp = ns_to_ktime(time64);
+ 	}
+ }
++
++/**
++ * axienet_rx_hwtstamp - locked wrapper, see __axienet_rx_hwtstamp()
++ * @lp:		Pointer to axienet local structure
++ * @skb:	Pointer to the sk_buff structure
++ */
++static void axienet_rx_hwtstamp(struct axienet_local *lp,
++				struct sk_buff *skb)
++{
++	spin_lock(&lp->rxts_lock);
++	__axienet_rx_hwtstamp(lp, skb);
++	spin_unlock(&lp->rxts_lock);
++}
++
++/*
++ * RX timestamp FIFO self-healing.
++ *
++ * The PL glue pushes one 3-word record into the RX timestamp FIFO for every
++ * frame the MAC *receives*, and the driver pops exactly one record for every
++ * frame it *completes* (axienet_recv()). If a frame is timestamped but never
++ * reaches a DMA buffer (MAC FIFO overrun in a burst, control frames, errored
++ * frames, ...) one record too many stays in the FIFO, and from then on every
++ * received frame gets the timestamp of an EARLIER frame. The error never
++ * recovers by itself (seen on hardware: 170 stale records = 3-5 s of lag).
++ * A missing record, in contrast, heals by itself (the pop finds an empty FIFO).
++ *
++ * Fix: whenever RX has been idle for AXIENET_RXTS_IDLE_MS (no NAPI poll ran),
++ * every record still in the FIFO is stale by definition (a frame being
++ * received takes microseconds), so reset the FIFO.
++ */
++#define AXIENET_RXTS_IDLE_MS	5
++
++static void axienet_rxts_resync(struct timer_list *t)
++{
++	struct axienet_local *lp = from_timer(lp, t, rxts_resync_timer);
++	u32 words;
++
++	spin_lock(&lp->rxts_lock);
++	words = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RFO);
++	if (words) {
++		axienet_rxts_iow(lp, XAXIFIFO_TXTS_RDFR,
++				 XAXIFIFO_TXTS_RESET_MASK);
++		axienet_rxts_iow(lp, XAXIFIFO_TXTS_SRR,
++				 XAXIFIFO_TXTS_RESET_MASK);
++		dev_info_ratelimited(lp->dev,
++				     "RX timestamp FIFO resync: dropped %u stale word(s)\n",
++				     words);
++	}
++	spin_unlock(&lp->rxts_lock);
++}
++
++static inline void axienet_rxts_arm_resync(struct axienet_local *lp)
++{
++	if (lp->eth_hasptp && lp->rx_ts_regs &&
++	    lp->axienet_config->mactype == XAXIENET_10G_25G)
++		mod_timer(&lp->rxts_resync_timer,
++			  jiffies + msecs_to_jiffies(AXIENET_RXTS_IDLE_MS));
++}
+ #endif
+ 
+ /**
+@@ -2428,6 +2486,10 @@ int xaxienet_rx_poll(struct napi_struct *napi, int quota)
+ 		cr = axienet_dma_in32(q, XAXIDMA_RX_CR_OFFSET);
+ 		cr |= (XAXIDMA_IRQ_IOC_MASK | XAXIDMA_IRQ_DELAY_MASK);
+ 		axienet_dma_out32(q, XAXIDMA_RX_CR_OFFSET, cr);
++#endif
++#ifdef CONFIG_XILINX_AXI_EMAC_HWTSTAMP
++		/* RX went idle: drop any stale RX timestamp record later */
++		axienet_rxts_arm_resync(lp);
+ #endif
+ 	}
+ 
+@@ -3007,6 +3069,11 @@ static int axienet_stop(struct net_device *ndev)
+ 		phylink_stop(lp->phylink);
+ 		phylink_disconnect_phy(lp->phylink);
+ 	}
++#ifdef CONFIG_XILINX_AXI_EMAC_HWTSTAMP
++	/* rx_ts_regs is only set in probe, right before timer_setup() */
++	if (lp->rx_ts_regs)
++		timer_delete_sync(&lp->rxts_resync_timer);
++#endif
+ 
+ 	if (lp->axienet_config->setoptions)
+ 		lp->axienet_config->setoptions(ndev, lp->options &
+@@ -5386,6 +5453,8 @@ static int axienet_probe(struct platform_device *pdev)
+ 							GFP_KERNEL);
+ 		}
+ 		spin_lock_init(&lp->ptp_tx_lock);
++		spin_lock_init(&lp->rxts_lock);
++		timer_setup(&lp->rxts_resync_timer, axienet_rxts_resync, 0);
+ 		of_node_put(np);
+ #endif
+ 		lp->eoe_connected = of_property_read_bool(pdev->dev.of_node,
+-- 
+2.47.1.windows.2
+
