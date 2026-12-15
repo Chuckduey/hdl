@@ -55,8 +55,10 @@ def enable_hwtstamp(sock, iface):
                                                   HWTSTAMP_FILTER_ALL))
     ifr = struct.pack("16sP", iface.encode(), ctypes.addressof(cfg))
     fcntl.ioctl(sock.fileno(), SIOCSHWTSTAMP, ifr)
+    # also ask for the kernel's software RX stamp (taken when the frame enters the
+    # network stack, i.e. no application/scheduling delay): shown as "sw-hw"
     flags = (SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE |
-             SOF_TIMESTAMPING_RAW_HARDWARE)
+             SOF_TIMESTAMPING_RAW_HARDWARE | (1 << 3) | (1 << 4))
     sock.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPING, flags)
 
 
@@ -64,8 +66,12 @@ def hw_stamp(ancdata):
     for level, typ, data in ancdata:
         if level == socket.SOL_SOCKET and typ == SCM_TIMESTAMPING:
             v = struct.unpack("6q", data[:48])   # sw, hw-sys (deprecated), hw-raw
+            hw_stamp.last_sw = v[0] + v[1] * 1e-9 if v[0] else None
             return v[4], v[5]
     return None
+
+
+hw_stamp.last_sw = None
 
 
 def show(tag, hw, phc, rt):
@@ -73,8 +79,10 @@ def show(tag, hw, phc, rt):
         print(f"{tag}: no hardware timestamp delivered")
         return
     hws = hw[0] + hw[1] * 1e-9
+    sw = hw_stamp.last_sw
+    swtxt = f"  sw-hw={sw - hws:+.6f}" if sw else ""
     print(f"{tag}: hw={hw[0]}.{hw[1]:09d}  phc={phc:.9f}  phc-hw={phc - hws:+.9f}  "
-          f"(realtime-hw={rt - hws:+.6f})")
+          f"(realtime-hw={rt - hws:+.6f}){swtxt}")
 
 
 def main():
