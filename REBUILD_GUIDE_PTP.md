@@ -245,9 +245,10 @@ ls -l --time-style=full-iso sfp10g.dtbo sfp10g_ptp.dtbo   # BOTH must exist and 
 fdtoverlay -i stock_system.dtb -o system_B.dtb sfp10g.dtbo sfp10g_ptp.dtbo
 
 # --- mandatory checks: do not copy system_B.dtb to the SD card unless all four pass ---
-fdtdump system_B.dtb | grep -c "xlnx,include-dre"    # MUST print 0
-fdtdump system_B.dtb | grep    "port-period-ps"      # MUST print a line with 00 00 19 00 (= 6400)
-fdtdump system_B.dtb | grep -c "xlnx,eth-hasptp"     # MUST print 1
+# (2>/dev/null only hides fdtdump's own "not meant for general use" banner)
+fdtdump system_B.dtb 2>/dev/null | grep -c "xlnx,include-dre"    # MUST print 0
+fdtdump system_B.dtb 2>/dev/null | grep    "port-period-ps"      # MUST print a line with 00 00 19 00 (= 6400)
+fdtdump system_B.dtb 2>/dev/null | grep -c "xlnx,eth-hasptp"     # MUST print 1
 ls -l --time-style=full-iso system_B.dtb             # timestamp = now
 ```
 
