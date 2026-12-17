@@ -60,8 +60,18 @@ def main():
     ap.add_argument("--config", type=lambda x: int(x, 0), default=None,
                     help="live-write config reg 0x000 (driver sets 0x00010001; try 0x00010011 "
                          "= + AUTO_REF bit4) then run 'sudo phc_ctl /dev/ptp0 set'")
+    ap.add_argument("--sys-ppm", type=float, default=None,
+                    help="live-write the SYSTEM timer period at 0x034/0x038 as 4 ns * (1+ppm/1e6) "
+                         "(e.g. 100); the 'sys ran x1.0001' line then shows whether that register "
+                         "really steers the clock. Use 0 to restore 4 ns. Do not run ptp4l meanwhile")
     a = ap.parse_args()
     r = Regs(a.base)
+
+    if a.sys_ppm is not None:
+        v = int(round(4.0 * (1.0 + a.sys_ppm * 1e-6) * (1 << 48)))
+        print("writing system period (0x034/0x038) = 0x%016x" % v)
+        r.wr(0x034, v & 0xFFFFFFFF)
+        r.wr(0x038, v >> 32)
 
     if a.config is not None:
         print("config 0x000 <- 0x%08x (was 0x%08x)" % (a.config, r.rd(0x000)))

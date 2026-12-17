@@ -80,7 +80,15 @@
 
 			/* IEEE-1588 timer / syncer (PHC) */
 			axi_sfp_ptp_timer: ptp-timer@84b10000 {
-				compatible = "xlnx,timer-syncer-1588-2.0";
+				/*
+				 * "-3.0" is required: the driver then writes the system
+				 * timer period to 0x034/0x038, where this IP really keeps
+				 * it (reads back 4.0 ns). With "-2.0" the driver uses the
+				 * legacy 0x130/0x134, which do not exist in this IP (read
+				 * back 0), so every adjfine() from ptp4l was silently lost
+				 * and the PHC frequency could never be corrected.
+				 */
+				compatible = "xlnx,timer-syncer-1588-3.0";
 				reg = <0x84b10000 0x10000>;
 				/*
 				 * IP is built as CORE_MODE = Timer_Syncer with

@@ -16,11 +16,16 @@ and which MAC counter (bad FCS, pause, runt, ...) matches that difference.
   sudo python3 mac_stats.py --all              # also show counters that are zero
 
 Only counters that are non-zero in an interval are printed (unless --all).
-Run it next to the logging loop that counts "RX timestamp FIFO resync" lines.
+The  resync=  column is the number of "RX timestamp FIFO resync" kernel messages in the
+interval.  Use a LONG interval (60 s or more): mac-drv has +-1 of timing noise per
+interval, so only a sum over many intervals is meaningful.  If the sum of mac-drv is
+about equal to the sum of resync, the leaked records are frames lost after the MAC.
 """
 import argparse
 import mmap
 import os
+import re
+import subprocess
 import time
 
 BASE = 0x84B00000
@@ -61,6 +66,28 @@ def drv(ifname, name):
         return 0
 
 
+def uptime():
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+def resyncs(since):
+    """'RX timestamp FIFO resync' kernel messages newer than 'since' (uptime seconds).
+
+    Counting only NEW lines (by their [timestamp]) keeps this correct when the kernel
+    ring buffer is full and old lines are being overwritten (a plain line count then
+    stays constant or even shrinks)."""
+    try:
+        out = subprocess.run(["dmesg"], capture_output=True, text=True).stdout
+    except OSError:
+        return 0
+    n = 0
+    for m in re.finditer(r"^\[\s*([0-9.]+)\].*RX timestamp FIFO resync", out, re.M):
+        if float(m.group(1)) > since:
+            n += 1
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=float, default=10.0)
@@ -87,6 +114,8 @@ def main():
     tick()                                # discard everything before we started
     last_rx = drv(a.ifname, "rx_packets")
     last_dropped = drv(a.ifname, "rx_dropped")
+    up0 = uptime()
+    last_resync = 0
     t_last = time.time()
     k = 0
     while a.n == 0 or k < a.n:
@@ -100,10 +129,12 @@ def main():
         diff = vals["rx_total_packets"] - drv_rx
         parts = ["%s=%d" % (n, v) for n, v in vals.items()
                  if n != "rx_total_packets" and (v or a.all)]
-        print("%s  %5.1fs  mac_total=%d  driver_rx=%d  mac-drv=%+d  drv_rx_dropped=%+d  | %s" % (
-            time.strftime("%H:%M:%S"), now - t_last, vals["rx_total_packets"], drv_rx,
-            diff, dr - last_dropped, " ".join(parts)), flush=True)
-        last_rx, last_dropped, t_last = rx, dr, now
+        rs = resyncs(up0)
+        print("%s  %5.1fs  mac_total=%d  driver_rx=%d  mac-drv=%+d  resync=%+d  "
+              "drv_rx_dropped=%+d  | %s" % (
+                  time.strftime("%H:%M:%S"), now - t_last, vals["rx_total_packets"], drv_rx,
+                  diff, rs - last_resync, dr - last_dropped, " ".join(parts)), flush=True)
+        last_rx, last_dropped, last_resync, t_last = rx, dr, rs, now
         k += 1
 
 
