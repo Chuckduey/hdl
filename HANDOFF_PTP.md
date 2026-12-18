@@ -1,85 +1,67 @@
-# HANDOFF: ZCU102 + AD9083 EVB, 10G SFP0 + IEEE 1588 PTP (paste/open this in the new chat)
+# HANDOFF: ZCU102 + AD9083 EVB, 10G SFP0 + IEEE 1588 PTP (open this in a new chat)
 
-Workspace: `C:\fpga_work\ADI_HDL` (ADI HDL, Vivado 2022.2, project `projects/ad9083_evb/zcu102`)
-Prior full transcript (search, don't read linearly):
-`C:\Users\charduey\.cursor\projects\c-fpga-work-ADI-HDL\agent-transcripts\13282a1c-3506-45f3-b6cf-ac6c906a5645\13282a1c-3506-45f3-b6cf-ac6c906a5645.jsonl`
+Workspace: `C:\fpga_work\ADI_HDL` (ADI HDL branch `hdl_2022_r2`, Vivado/Vitis 2022.2,
+project `projects/ad9083_evb/zcu102`). Git branch `ptp-10g-work`, remote `ubuntu` =
+`cduey@CD-HP-FLEX-UBUNTU:git/adi_hdl_ptp.git` (see `GIT_SERVER_SETUP.md`).
+Full procedure + results: `REBUILD_GUIDE_PTP.md` (Parts A-J). Status snapshot, optical vs copper results and the
+improvement/brainstorm list (external reference clock etc.): `PTP_STATUS_20261217.md`. Transcripts of earlier chats are in
+`C:\Users\charduey\.cursor\projects\c-fpga-work-ADI-HDL\agent-transcripts\` (search, do not read linearly).
 
-## UPDATE 2026-12-10 (read this first; supersedes the "OPEN PROBLEM" analysis below)
-Root causes found from board measurements + AMD PG210; fixes written, NOT yet built/tested.
-Full step-by-step build/test procedure: `REBUILD_GUIDE_PTP.md` (repo root).
-1. Port timers ran x0.625: driver programmed 4 ns, MAC clock is 6.4 ns -> kernel patch
-   `DeviceTreeBoot/kernel_patches/0001-*` + `xlnx,port-period-ps = <6400>` in `sfp10g.dtso`.
-2. Port timers drift vs system timer (4.6/8.5 ppm): syncer built with `CORE_CONFIGURATION 0`; AMD reference uses
-   `1` + `RESYNC_CLK_PERIOD 6400` -> changed in `sfp_10g_ptp_bd.tcl` (needs new bitstream; verify with build log `SFP-PTP:` lines).
-3. RX ts records corrupt/surplus: RX glue was clocked from `rx_clk_out`; PG210 puts `rx_ptp_tstamp_*` in the
-   `rx_core_clk` (= `sfp_core_clk`) domain -> glue + CDC moved to `sfp_core_clk` in `sfp_10g_ptp_bd.tcl`.
-4. Driver hardening `0002-*`: 1 s atomic busy-waits in RX/TX timestamp paths -> 100 us, record validation/resync.
-   (Possible contributor to the ~12 h crash; unproven. `ZCU102-PTP/soak_logger.py` + guide Part G capture the next crash.)
-5. `ZCU102-PTP/ptp_regs.py` / `fifo_dump.py`: never read FIFO registers via `mmap[o:o+4]` (aarch64 memcpy does 2 loads and
-   pops 2 FIFO words); use `memoryview(...).cast("I")`. All earlier `fifo_dump.py dump` output was therefore bogus.
-Still open: link-loss oops in `axienet_pcs_get_state` (XXV 0x40C), AD9528 SPI -5, delete `C:\fpga_work\tmp_k` (with approval).
+## STATE (2026-12-17): WORKING
+* 10G link up (10 Gb/s full), ping/TCP/SSH work. PHC `/dev/ptp0` = PL timer (`ethtool -T eth0`).
+* TX and RX hardware timestamps correct; port timers follow the system timer (CORE_CONFIGURATION 1).
+* `ptp4l -s -m -i eth0 --domainNumber=19` locks to a MasterClock GMR1000 (same switch): offset robust
+  sigma about 46 ns, mean 0, freq about -347 ppb, path delay 7.89 us; phc2sys sigma 27 ns.
+  `ZCU102-PTP/ptp_gpio_sync_tool.py` works (GPIO edge error 0.6 us = software latency).
+* Uptime test: 42.8 h without a crash (the original "crash after about 12 h" is not explained, not reproduced).
 
-## Goal
-Working 10Gb SFP+ link (SFP0) with IEEE 1588 PTP hardware timestamping on ADI Kuiper Linux (ZCU102), so that
-`ptp4l` locks and the PTP GPIO sync tool (`ZCU102-PTP\ptp_gpio_sync_tool.py`, ported from a Raspberry Pi version) works.
-Builds happen on Ubuntu boxes (18.04 w/ Vitis, 24.04 w/ Vivado); the user moves the repo between them and brings back results.
+## Root causes found and fixed (details: guide section 0)
+1. Port timers ran x0.625 (driver 4 ns vs MAC clock 6.4 ns) -> kernel patch 0001 + `xlnx,port-period-ps = <6400>`.
+2. Port timers drifted vs the system timer -> timer syncer `CORE_CONFIGURATION 1`, `RESYNC_CLK_PERIOD 6400` (bitstream).
+3. RX timestamp glue in the wrong clock domain -> moved to `sfp_core_clk` (= `rx_core_clk`) (bitstream); patch 0002
+   hardens the driver (100 us bounded polls instead of 1 s, record validation, resync).
+4. Stale RX timestamp records (leak of about 1 record per 40-100 s) made timestamps lag by seconds over hours
+   -> kernel patch 0003 (reset the FIFO after 5 ms RX idle if words remain; dmesg
+   `RX timestamp FIFO resync: dropped 3 stale word(s)`).
+5. ptp4l could not steer the clock (offset +470 ns/s): DT compatible must be `xlnx,timer-syncer-1588-3.0` so the
+   driver writes the system period to 0x034/0x038 (the 0x130/0x134 of `-2.0` do not exist in this IP). Proven with
+   `ptp_regs.py --sys-ppm 100` (x1.000097 on sys/tx/rx).
+Also: `xlnx,include-dre` must NOT be in the DMA node (TCP data fails). Always `rm -f` old `.dtbo`/`.dtb` before rebuilding
+(a stale `sfp10g.dtbo` once hid a dtc error).
 
-## Status
-DONE / WORKING:
-- Scripted BD, glue RTL, XDC, system_top changes; clean build; BOOT.BIN, DT overlays, rebuilt kernel (6.12.77, ADI linux commit 4b2e305bc496).
-- 10G link up (10Gbps/Full), ping/TCP/SSH work (needed `xlnx,include-dre` REMOVED from the DMA node).
-- `/dev/ptp0` = PL timer (`ethtool -T eth0` -> PHC index 0). PHC verified good: correct rate, `phc_ctl set` works.
-- PTP tool PHC lookup fixed (uses `ethtool -T`).
-- Boot messages "could not determine Timer IRQ" and "Ethernet core IRQ not defined" are BENIGN (tod_intr / MAC IRQ intentionally not wired; driver polls).
+## Open items
+* Source of the leaked RX records (suspect: line-coding errors `rx_bad_code` 20-98/min on the 10G link: SFP module/cable/
+  partner port; resyncs often come in pairs exactly 1.000 s apart -> a 1 Hz frame?). Tools: `ZCU102-PTP/mac_stats.py`.
+  Harmless for PTP so far (no offset above 140 ns in 9 resyncs inside an 18 min run).
+* Optical vs copper DONE (guide Part J3): `eth1` = PS GEM3 RJ45 (`/dev/ptp1`). Offset robust sigma 44.5 ns (copper) vs 46.0 ns
+  (optical): no real difference, both at a ~45 ns floor, so the limit is upstream (switch / GM / servo). Next: direct GM link,
+  quiet network, hardware 1PPS out/in, external 10/100 MHz reference (see `PTP_STATUS_20261217.md`).
+* The 12 h crash cause is unknown; `ZCU102-PTP/soak_logger.py` + guide Part G keep logging.
+* Kernel oops in `axienet_pcs_get_state` (XXV 0x40C) when SFP has no signal; keep eth0 down without a cable.
+* AD9528 SPI probe error -5 at boot (unrelated).
+* `C:\fpga_work\tmp_k` (scratch copy of ADI Linux sources): delete only with the user's approval.
+* `zcu102_10g_ptp_setup_guide.md` is outdated (superseded by `REBUILD_GUIDE_PTP.md`).
+* Optional: port to hdl_2026_r1 / Vivado 2025.1.
 
-OPEN PROBLEM: **hardware RX (and presumably TX) timestamps are wrong**, so ptp4l shows huge offsets, negative delay, clockcheck faults.
-`ZCU102-PTP\hwts_check.py rx --port 9999` on the board gave e.g. `hw=1.796920119` s (= 1,796,920,119 ns, i.e. looks like Unix SECONDS in the ns word),
-vs PHC `1796920247.0`; hw advances ~0.7x real time (8,4,3,2,2 counts for 10.96,4.17,5.35,3.12,2.79 s) and lags PHC by ~128 s.
+## Key facts
+* Registers (PTP timer @0x84B10000): config 0x000; snapshot 0x004 (write 1); system time 0x100/0x104/0x108;
+  TX port 0x214/0x218/0x21C; RX port 0x234/0x238/0x23C; port periods 0x208/0x20C (TX), 0x228/0x22C (RX);
+  system period (v3) 0x034/0x038. Periods are Q16.48 ns (4 ns = `0x0004000000000000`, 6.4 ns = `0x0006666666666666`).
+* MAC (PG210) @0x84B00000, statistics latched by writing 1 to TICK_REG 0x0020. TX-ts FIFO 0x84B20000, RX-ts FIFO 0x84B30000
+  (AXI FIFO: ISR 0x00, RDFR 0x18, RDFO 0x1C, RDFD 0x20, RLR 0x24, SRR 0x28; reset mask 0xA5). One 12-byte `{ns, sec, 0}` record
+  per received frame; stale records persist, a deficit heals itself.
+* aarch64 Python: never read device registers with a 4-byte mmap slice (two loads, pops two FIFO words); use
+  `memoryview(mmap).cast("I")`.
+* Kernel: ADI linux commit 4b2e305bc496 (6.12.77); patches in `DeviceTreeBoot/kernel_patches/0001..0003`, applied in `~/linux`
+  on the Ubuntu 24.04 box; `uname -r` must read `6.12.77-g4b2e305bc496-dirty`.
+* DT: overlays `sfp10g.dtso` + `sfp10g_ptp.dtso` onto the STOCK `stock_system.dtb` with `fdtoverlay`; guide Part C has
+  five mandatory `fdtdump` checks.
+* Clocks: `sys_cpu_clk` 100 MHz; `sfp_core_clk` = `tx_clk_out` 156.25 MHz; `sfp_ptp_ts_clk` 250 MHz.
 
-Hypotheses:
- (a) MAC 80-bit timestamp/TOD field layout differs from what the BD concat + glue assume (I assumed `{sec[47:0], ns[31:0]}` going into `ctl_tx/rx_systemtimerin`, word0=ts[31:0]=ns, word1=ts[63:32]=sec).
- (b) The syncer PORT timers (TX/RX) run slow / are offset (e.g. driver `ptp_xilinx.c` writes `4<<48` into port period regs 0x208/0x20C and 0x228/0x22C at probe; syncer is configured TS_CLK_PERIOD 4.000 with a 250 MHz ts clock, and the `core_tx0/rx0_period` inputs come from xxv `tx/rx_period_ns_0`, 156.25 MHz core = 6.4 ns).
-Neither is confirmed. Do NOT rebuild hardware until the register data below says which.
-
-## IMMEDIATE NEXT STEP (user will paste results)
-On the board (stop ptp4l/phc2sys first):
-```
-sudo pkill ptp4l; sudo pkill phc2sys
-sudo python3 ptp_regs.py --n 3 --interval 5
-```
-Script: `C:\fpga_work\ADI_HDL\ZCU102-PTP\ptp_regs.py` (mmaps /dev/mem at 0x84B10000; writes 1 to snapshot reg 0x004; reads
-SYS 0x100/0x104/0x108, TX port 0x214/0x218/0x21C, RX port 0x234/0x238/0x23C; periods 0x130/0x134, 0x208/0x20C, 0x228/0x22C; config 0x000;
-prints each timer's rate vs CLOCK_MONOTONIC and port-minus-system offset). If `/dev/mem` is refused, use `devmem` equivalents.
-
-Interpretation:
-- Port timers slow (rate ~0.625/0.72) and/or offset ~128 s from SYS -> PL port timers wrong. Fix options: patch `ptp_xilinx.c` (don't write 4 ns to port period regs / write the correct period for the 156.25 MHz MAC clock, i.e. 6.4 ns Q16.48), or fix period pins / TS_CLK_PERIOD / RESYNC settings in BD. Rebuild kernel (24.04 box) and/or hardware.
-- Port timers match SYS (rate 1.0, offset ~0) -> the MAC output format/glue word order is wrong. Swap TOD concat order in BD (`sfp_tx_tod_concat` / `sfp_rx_tod_concat`) and/or glue word packing (e.g. layout `{ns[79:48], sec[47:0]}`), rebuild hardware. Remember MAC port widths: `tx/rx_ptp_tstamp_out_0[79:0]`, `ctl_tx/rx_systemtimerin_0[79:0]`, syncer `tx/rx_tod_sec_0[47:0]`, `tx/rx_tod_ns_0[31:0]`, `core_tx0/rx0_period_0[63:0]` (all confirmed from generated stubs).
-
-## Key files (all under `C:\fpga_work\ADI_HDL`)
-Hardware (project `projects\ad9083_evb\zcu102\`):
-- `sfp_10g_ptp_bd.tcl` - my BD script (xxv_ethernet_0, ptp_1588_timer_syncer_0, TOD concats, DMA, FIFOs, interrupts ps-14/ps-15 -> SPI 110/111)
-- `sfp10g_ptp_rx_glue.v` - RX timestamp FIFO packing (word0=ptp_tsdat[31:0], word1=[63:32], word2=0)
-- `sfp10g_ptp_tx_glue.v` - TX control-word pop at SOP, TX timestamp 3-beat packing (ts_w0=[31:0], ts_w1=[63:32], ts_w2={tag,16'h0})
-- `system_bd.tcl`, `Makefile`, `system_top.v`, `system_constr.xdc`
-- Generated stubs (port widths): `ad9083_evb_zcu102.gen\sources_1\bd\system\ip\...`
-Boot / device tree (`DeviceTreeBoot\`):
-- `sfp10g.dtso` (clock, DMA @9c420000 w/o include-dre, FIFOs @84b20000/@84b30000, ptp-timer @84b10000, ethernet @84b00000), `sfp10g_ptp.dtso` (adds hasptp/ptp-hardware-clock/fifo links)
-- `SDCARD_STEPS.md` - full SD-card procedure (BOOT.BIN via xsct `app create` for FSBL/PMUFW + bootgen, `fdtoverlay` merge onto stock system.dtb, kernel config + build with GCC_PLUGINS off)
-PTP tool (`ZCU102-PTP\`): `ptp_gpio_sync_tool.py`, `hwts_check.py` (hw timestamp vs PHC test), `ptp_regs.py` (NEW register dump), `ptp_pulse.c`, `README.md`
-Test result files from user (in `C:\Users\charduey\Downloads\`): `PHC_Test.txt`, `boot_messages.txt`, `dmesg_dec10.txt`
-
-## Driver / HW facts needed for the fix
-- Driver: `xilinx_axienet` xxv path with internal SG-DMA (no `dmas`), uses `axistream-connected`, `axififo-connected` (TX ts FIFO), `xlnx,rxtsfifo`, `ptp-hardware-clock`, `xlnx,eth-hasptp`.
-- RX: driver reads one 12-byte record per frame from RX-ts FIFO: `nsec=word0`, `sec=word1`, `time64 = sec*NS_PER_SEC + nsec`. TX record: word0=ns, word1=sec, word2 tag in bits 31:16. One control word per TX frame into the TX-ts FIFO (NOOP or two-step+tag).
-- `ptp_xilinx.c`: compatible `xlnx,timer-syncer-1588-2.0` uses period regs 0x130/0x134; `xlnx,has-timer-syncer` -> `use_sys_timer_only` (reads SYS time 0x100/0x104/0x108 after writing 1 to 0x004); probe writes `incr = 4<<48` to sys and port period regs; `max_adj`=64000000. ADI source copy for reference: `C:\fpga_work\tmp_k` (scratch; delete only with user approval).
-- Clocks: `sys_cpu_clk` 100 MHz (pl_clk0, zynqmp_clk 71); `sfp_core_clk`=tx_clk_out 156.25 MHz (MAC/DMA/HP0); `sfp_rx_clk`; `sfp_ptp_ts_clk`=pl_clk1 250 MHz. Address map: 0x84B00000 eth, 0x84B10000 ptp timer, 0x84B20000/0x84B30000 FIFOs, 0x9C420000 DMA.
-- ptp4l `clockcheck` compares Sync RX hw timestamp against CLOCK_MONOTONIC, so wrong RX stamps -> faults.
-
-## Other pending / lower priority
-- Earlier kernel oops (sync external abort at XXV 0x40C in `axienet_pcs_get_state`) when SFP has no signal; workaround: keep eth0 down without a cable. Not root-caused.
-- `zcu102_10g_ptp_setup_guide.md` (original AI-written guide) is outdated; update when done.
-- Delete scratch `C:\fpga_work\tmp_k` with user approval.
-- Unrelated: AD9528 SPI probe error -5 at boot.
-
-## Environment notes
-Windows host (PowerShell) for editing; builds/boards on Ubuntu/Linux. Vivado/Vitis 2022.2 (no `hsi`; use xsct). Build with `make`, `ADI_MAX_OOC_JOBS=1`. Prefer `python -B` / `ast.parse` for syntax checks (recursive `Remove-Item` calls were blocked by auto-review).
+## Machines
+* Windows PC (PowerShell) `C:\fpga_work\ADI_HDL`: editing, git. Passwordless SSH to the two machines below works.
+* Ubuntu 24.04 `cduey@192.168.10.208` (`CD-HP-FLEX-UBUNTU`): Vivado, kernel tree `~/linux`, repo `~/ADI_HDL`, bare repo
+  `~/git/adi_hdl_ptp.git`. Ubuntu 18.04 box with Vitis builds BOOT.BIN.
+* ZCU102 `analog@192.168.10.195` (hostname `d34afbb4f3f3`): repo `~/adi_hdl_ptp`, scripts in `~/adi_hdl_ptp/ZCU102-PTP`.
+  sudo needs a password until the user enables passwordless sudo.
+* Vivado/Vitis 2022.2 (no `hsi`; use xsct). Build with `make`, `ADI_MAX_OOC_JOBS=1`.

@@ -4,22 +4,24 @@ Written 2026-12-10 for someone who has not built a Vivado release or a Linux ker
 Follow the parts in order. Every command can be copied as-is; text in `<angle brackets>` is
 something you replace with your own value.
 
-> **Status of this guide.** The root causes below are backed by measurements you took on the
-> board and by AMD's product guides (PG210). The *fixes* are written but **not yet built or
-> tested** (this PC has no Vivado, no Linux toolchain and no board). Part F tells you exactly how
-> to prove each fix worked, and Part I tells you how to go back.
+> **Status of this guide (updated 2026-12-17).** All fixes below have been built and tested on the
+> board. Result: 10G link up, TX/RX hardware timestamps correct, `ptp4l` locks to a MasterClock
+> GMR1000 with robust sigma of about 46 ns (see Part J), no crash in 42 h of uptime. Part F tells
+> you how to prove each fix, and Part I tells you how to go back.
 
 ---------------------------------------------------------------------------------------------
 
 ## 0. The short version
 
-### What was wrong (3 separate problems, all found from your data)
+### What was wrong (5 separate problems, all found from your data)
 
 | # | Problem | Evidence | Fix | Needs |
 |---|---------|----------|-----|-------|
 | 1 | **Port timers ran at x0.625** (the driver told them their clock was 4 ns, but the MAC clock is 6.4 ns) | `ptp_regs.py`: TX/RX ran x0.6250; after writing 6.4 ns they ran x1.0000 | Kernel patch 0001 + `xlnx,port-period-ps = <6400>` in the device tree | kernel + DTB |
 | 2 | **Port timers drift against the system timer** (4.6 ppm TX, 8.5 ppm RX, never re-synchronised) | `ptp_regs.py` after the period fix: offset kept growing, e.g. -23 us, -47 us, -70 us every 5 s | The timer-syncer IP was built with `CORE_CONFIGURATION 0` (port timers free-run). AMD's reference uses `1` + `RESYNC_CLK_PERIOD 6400` | **new bitstream** |
 | 3 | **RX timestamp records were corrupted / out of step** (FIFO slowly filled up with stale records, words shifted) | RX-ts FIFO grew ~0.5 % of frames and ended up full (2048 words = 13 s of lag) | My RX glue ran on `rx_clk_out`, but PG210 says `rx_ptp_tstamp_*` belong to the `rx_core_clk` domain (= `tx_clk_out` in this design). Sampling a strobe in the wrong, asynchronous clock domain loses/duplicates it | **new bitstream** (+ kernel patch 0002 as a safety net) |
+| 4 | **Stale RX timestamp records** (a frame the MAC timestamps but never delivers leaves one 12-byte record behind; every later frame then gets an older frame's timestamp, lag grows to seconds over hours) | `fifo_dump.py watch`: `RDFO` stuck at 510-1332 words; `hwts_check.py rx`: `sw-hw` 3-5 s | Kernel patch 0003: after 5 ms of RX idle the FIFO is reset if it still holds words (`dmesg`: `RX timestamp FIFO resync: dropped 3 stale word(s)`) | kernel |
+| 5 | **ptp4l could not steer the clock** (offset grew about 470 ns every second, servo never locked). `ptp_xilinx.c` with `xlnx,timer-syncer-1588-2.0` writes the frequency adjustment to period registers 0x130/0x134, which do not exist in this IP; the live system-timer period is at 0x034/0x038 | `ptp_regs.py --sys-ppm 100`: writing 0x034/0x038 made sys, tx and rx all run x1.000097-x1.000099; 0x130/0x134 read 0 | DT compatible `xlnx,timer-syncer-1588-3.0` in `sfp10g.dtso` (the driver then uses 0x034/0x038) | **DTB only** |
 
 Also found while reading the driver: it busy-waits **up to 1 second per frame** inside
 interrupt/softirq context if the timestamp FIFO holds a partial record. That is a very plausible
@@ -49,12 +51,15 @@ All paths are relative to the repo root (`C:\fpga_work\ADI_HDL`, on Linux wherev
 |------|--------|
 | `projects/ad9083_evb/zcu102/sfp_10g_ptp_bd.tcl` | RX timestamp glue and its clock-crossing FIFO moved to `sfp_core_clk` (= `rx_core_clk`); the now-unused RX reset generator was removed; timer syncer set to `CORE_CONFIGURATION 1` and `RESYNC_CLK_PERIOD 6400`; the resulting syncer settings are printed in the build log |
 | `projects/ad9083_evb/zcu102/sfp10g_ptp_rx_glue.v` | Comments only (documents the clock domain). The logic is unchanged |
-| `DeviceTreeBoot/sfp10g.dtso` | Adds `xlnx,port-period-ps = <6400>;` to the PTP timer node |
+| `DeviceTreeBoot/sfp10g.dtso` | Adds `xlnx,port-period-ps = <6400>;` to the PTP timer node; PTP timer `compatible` is `xlnx,timer-syncer-1588-3.0` (**required**, see problem 5); DMA node has **no** `xlnx,include-dre` |
 | `DeviceTreeBoot/kernel_patches/0001-...patch` | `ptp_xilinx.c`: port timers get their own period (from the new DT property) instead of the 4 ns of the 250 MHz timer clock |
 | `DeviceTreeBoot/kernel_patches/0003-...patch` | `xilinx_axienet_main.c/.h`: self-healing RX timestamp FIFO. A frame the MAC timestamps but never delivers leaves one stale record behind, and every later frame then gets an older frame's timestamp (measured: 170 stale records = 3-5 s error, growing for hours). After 5 ms of RX idle the FIFO is reset, so any stale record is dropped |
 | `DeviceTreeBoot/kernel_patches/0002-...patch` | `xilinx_axienet_main.c`: bounded (100 us) polling instead of up to 1 s; exactly one 12-byte record per frame; a record is validated (pad word 0, ns < 1e9) and the FIFO is re-synchronised instead of delivering a wrong timestamp; rate-limited error messages |
 | `ZCU102-PTP/ptp_regs.py`, `fifo_dump.py` | Register reads now use real 32-bit accesses (the old 4-byte slice read twice on aarch64 and *popped two FIFO words per read*) |
 | `ZCU102-PTP/soak_logger.py` | New. One-line-per-30-s health log that survives a crash |
+| `ZCU102-PTP/ptp_regs.py` | `--sys-ppm N` writes the system-timer period (0x034/0x038) with an N ppm error; shows the "system period (v3)" line. Use it to prove the timer really can be steered; `--sys-ppm 0` restores 4.000000 ns |
+| `ZCU102-PTP/mac_stats.py` | Reads the PG210 MAC statistics counters (base 0x84B00000) next to the driver's `rx_packets`, plus the number of resync messages per interval. Used to look for the source of leaked RX records (`rx_bad_code`, `rx_framing_err` = marginal link) |
+| `ZCU102-PTP/hwts_check.py` | Also prints `sw-hw` (software RX timestamp minus hardware timestamp) |
 
 The old SD-card guide `DeviceTreeBoot/SDCARD_STEPS.md` is superseded by this file. Its `hsi` commands do
 not work on your tools (you correctly used `xsct`); the working version is in Part B.
@@ -245,8 +250,9 @@ ls -l --time-style=full-iso sfp10g.dtbo sfp10g_ptp.dtbo   # BOTH must exist and 
 
 fdtoverlay -i stock_system.dtb -o system_B.dtb sfp10g.dtbo sfp10g_ptp.dtbo
 
-# --- mandatory checks: do not copy system_B.dtb to the SD card unless all four pass ---
+# --- mandatory checks: do not copy system_B.dtb to the SD card unless all five pass ---
 # (2>/dev/null only hides fdtdump's own "not meant for general use" banner)
+fdtdump system_B.dtb 2>/dev/null | grep    "timer-syncer-1588-3.0" # MUST print a line (NOT ...-2.0: ptp4l cannot steer the clock then)
 fdtdump system_B.dtb 2>/dev/null | grep -c "xlnx,include-dre"    # MUST print 0
 fdtdump system_B.dtb 2>/dev/null | grep    "port-period-ps"      # MUST print a line with 00 00 19 00 (= 6400)
 fdtdump system_B.dtb 2>/dev/null | grep -c "xlnx,eth-hasptp"     # MUST print 1
@@ -290,7 +296,7 @@ git fetch origin 4b2e305bc4964aedcb2fc9f4eadf2fe4046f3b82
 git checkout 4b2e305bc4964aedcb2fc9f4eadf2fe4046f3b82
 ```
 
-### D3. Apply the two patches
+### D3. Apply the three patches (0001, 0002, 0003)
 
 ```bash
 P=~/ADI_HDL/DeviceTreeBoot/kernel_patches
@@ -433,12 +439,28 @@ hour is fine; a steady stream means frames are being lost between the MAC and th
 
 ### F5. PTP itself
 
-Run `ptp4l` the way you normally do (for example `sudo ptp4l -i eth0 -m -2 -H`) against your master.
-Pass: `master offset` values settle to a small number (hundreds of ns to a few us, depending on the
-partner), the servo reaches `s2` (locked), and there are **no** `clockcheck` faults and no negative
-`path delay`. Then run your `ptp_gpio_sync_tool.py`.
+Run `ptp4l` against your master (domain 19 in this lab):
 
-If F2-F4 pass but F5 does not, the cause is in the PTP configuration/peer, not the FPGA; send me the
+```bash
+sudo pkill ptp4l; sudo pkill phc2sys
+sudo ptp4l -s -m -i eth0 --domainNumber=19
+```
+Pass: after the first step (a large `rms` once, when the clock is stepped to the master) the `rms`
+column falls to a few hundred ns within about 10 s and then stays at tens of ns; `freq` settles to a
+steady value (here about -300 ppb); `delay` is steady; no `clockcheck` faults, no negative delay.
+`offset` that **keeps growing about 470 ns every second** means the DT compatible is still
+`...-2.0` (problem 5). Quick register check afterwards: `sudo python3 ptp_regs.py --n 1` must show
+`system period (v3)` slightly different from 4.000000 ns (ptp4l moved it; e.g. 4.000002 ns for
+-0.46 ppm) while the legacy `system period` (0x130) stays 0.
+
+If you want to prove the steering on its own (no ptp4l running):
+`sudo python3 ptp_regs.py --sys-ppm 100 --n 3 --interval 5` must show sys, tx and rx all running
+x1.0001 (about x1.000097); then `--sys-ppm 0 --n 1` restores 4.000000 ns.
+
+Then run `sudo python3 ptp_gpio_sync_tool.py` (default `--iface eth0 --domain 19`). Reference result
+in Part J.
+
+If F2-F4 pass but F5 does not, the cause is in the PTP configuration/peer, not the FPGA; send the
 first 30 lines of the ptp4l output.
 
 ---------------------------------------------------------------------------------------------
@@ -534,6 +556,9 @@ oops happened with the SFP having no signal): `sudo ip link set eth0 down` when 
 | Port-timer drift remains | Syncer property not applied (A1) or needs the config experiment (F2) | Send A1 log lines + F2 output |
 | FIFO `RDFO` still creeps up | RX glue still wrong or frames lost between MAC and DMA | Send 5 min of `fifo_dump.py watch` |
 | `bad RX timestamp record` in dmesg | PL glue still emits odd words | Send first 20 lines + `fifo_dump.py dump` (with `eth0` down) |
+| `ptp4l` offset grows ~470 ns/s, never locks | PTP timer compatible is `...-2.0`, adjfine writes to dead registers 0x130/0x134 | Rebuild DTB with `-3.0` (Part C), check with `ptp_regs.py --n 1` that `system period (v3)` moves |
+| `phc-hw`/`sw-hw` grows to seconds, `RDFO` stays above 0 | Patch 0003 not in the running kernel (stale RX records) | Part D3 (all three patches), `dmesg` must show "RX timestamp FIFO resync" lines from time to time |
+| Few `RX timestamp FIFO resync: dropped 3 stale word(s)` per minute | One lost frame between MAC and DMA per event (`mac_stats.py`: `rx_bad_code`/`rx_framing_err` tell if the link is marginal). Harmless for PTP (see Part J) | Reseat/swap SFP module and cable; test another switch port |
 | `kernelrelease` does not match `uname -r` | `.scmversion` wrong | D4 |
 | 10G link down, `ethtool eth0` says no link | SFP/cable/partner; note the old no-signal oops | Check module in SFP**0**, cable, partner port; keep `eth0` down while unplugged |
 
@@ -544,6 +569,74 @@ oops happened with the SFP having no signal): `sudo ip link set eth0 down` when 
 * Copy the `.v1` files back over `BOOT.BIN`, `Image`, `system.dtb` on the card (both locations).
 * Git: `git -C ~/ADI_HDL status` shows the changed files. Nothing here deletes your old work; the
   previous behaviour is also recoverable from the transcript referenced in `HANDOFF_PTP.md`.
+
+---------------------------------------------------------------------------------------------
+
+## Part J. Results (2026-12-17) and the optical vs copper comparison
+
+### J1. Reference result: 10G optical SFP0 (`eth0`, PHC `/dev/ptp0`)
+
+Setup: MasterClock GMR1000 grandmaster (domain 19, clockIdentity `002132.fffe.021eb7`) on the same
+switch as the SFP cable; board runs `ptp_gpio_sync_tool.py`, about 18 minutes of ptp4l after lock.
+
+| Quantity | Result |
+|----------|--------|
+| ptp4l offset (PHC vs GM) | mean -0.04 ns, robust sigma 45.96 ns, 3-sigma 142.7 ns, P1-P99 = -122 ... +103 ns |
+| Frequency adjustment | mean -346.7 ppb, robust sigma 54.9 ppb |
+| Path delay | 7891 ns, robust sigma 8.9 ns (a store-and-forward switch is in the path) |
+| phc2sys offset (system clock vs PHC) | robust sigma 26.7 ns |
+| GPIO edge error (scheduled -> write done) | 0.62 us (software latency of `ptp_pulse`, **not** PTP accuracy) |
+| Worst `rms` in 18 min (after lock) | 106 ns, worst single `max` 192 ns |
+
+Real alignment to the grandmaster needs a scope: `emio0` pulse versus the GMR1000 1PPS output.
+
+### J2. About the "RX timestamp FIFO resync" messages
+
+* About one every 40-100 s (19 between uptime 1595 s and 3088 s). Each drops exactly 3 words = one
+  stale record = one frame the MAC timestamped but did not deliver.
+* They are **harmless for PTP**: none of the 9 resyncs inside the 18 minute ptp4l run produced an
+  offset above 140 ns. A leaked record only matters if a PTP frame arrives within the 5 ms before
+  the idle timer clears it. One exception: in an earlier run a resync at 431.24 s coincided with a
+  single ~100 us bad sample (the servo recovered in ~7 s); this was right after start-up.
+* Several come in pairs exactly 1.000 s apart (410.77/411.77, 1903.01/1904.01, 2528.63/2529.63).
+  Worth checking which 1 Hz frame this is (`tcpdump -i eth0 -e -n` around such a time).
+* To look for the cause: `sudo python3 mac_stats.py --interval 60 --n 30` and compare the sum of
+  `mac-drv` with the resync count; then reseat/swap the SFP module and cable, or use another switch port.
+
+### J3. Comparing optical with copper on this board
+
+The board has a second port: `eth1` = PS gigabit Ethernet (GEM3, `ff0e0000.ethernet`, RJ45,
+RGMII + DP83867 PHY, 10/100/1000). It has its **own** hardware clock (`/dev/ptp1`, "gem-ptp-timer"),
+hardware TX/RX timestamping, and no changes to the FPGA, kernel or DTB are needed. The tool finds
+the PHC from the interface name via `ethtool -T`, so:
+
+```bash
+sudo pkill ptp4l; sudo pkill phc2sys
+# keep eth0 up and untouched for ssh/VNC; give eth1 an address (NetworkManager does DHCP)
+ip -br addr show eth1                       # must be UP with an address, "ethtool eth1 | grep Speed" = 1000Mb/s
+ethtool -T eth1 | grep "PTP Hardware Clock"   # -> 1
+sudo python3 ptp_gpio_sync_tool.py --iface eth1 --domain 19 --prefix ptp_gpio_sync_copper
+```
+
+Plug the RJ45 into the **same switch** as the GMR1000. Compare with J1: offset robust sigma,
+frequency spread, path delay.
+
+What the comparison does and does not tell you: eth1 differs from eth0 in more than the medium. It
+is a different MAC and timestamp unit (GEM TSU versus the XXV core + timer syncer in the PL), a
+different PHC, and 1 Gb/s versus 10 Gb/s (switch store-and-forward delay and PHY latency change).
+It compares "this port versus that port", not copper versus fibre. For a pure media comparison with
+the **same** MAC/timestamp path you would need a copper SFP+ module in SFP0 that runs at 10 Gb/s
+(10GBASE-T SFP+; many hosts and cages do not support these reliably, and the XXV core here is a
+fixed 10G core so a 1000BASE-T SFP will not link).
+
+**Result (2026-12-17, GMR1000 on the same switch):** offset robust sigma 44.48 ns (3-sigma 137.1,
+P1-P99 -121 ... +94), frequency -409 ppb (sigma 52), path delay 8799 ns (sigma 10), phc2sys sigma 28 ns.
+Optical gave 45.96 ns, so the two ports are the same within the noise; path delay is 0.9 us longer
+on copper (1 Gb/s serialisation). Both hit the same ~45 ns floor, which points upstream of the
+board (switch, GM, servo). See `PTP_STATUS_20261217.md`.
+
+If ptp4l on `eth1` shows large offsets or `clockcheck` errors, the cause is the GEM driver/clock
+(not the FPGA); send the first 30 lines of the output and `dmesg | grep -iE "macb|gem|ptp"`.
 
 ---------------------------------------------------------------------------------------------
 
@@ -559,16 +652,16 @@ oops happened with the SFP having no signal): `sudo ip link set eth0 down` when 
   `RESYNC_CLK_PERIOD 6400` for a 10G 64-bit core.
 * The driver really does busy-wait up to 1 s in a softirq if a partial record sits in the FIFO.
 
-**Educated inferences (to be proven by Part F)**
-* That the clock-domain mistake in the RX glue explains the corrupted/surplus RX records. It fits
-  the symptoms, but I could not simulate it. F3 is the test.
-* That `CORE_CONFIGURATION 1` cures the port-timer drift. It is AMD's own recommended setting, but
-  the Vivado 2022.2 property names of this hidden IP are unverified (that is why A1 exists).
-* That the 12 h crash is related. It might be (long busy-waits, a full FIFO) or it might be the
-  link-loss register abort; Part G tells us.
+* (Added 2026-12-17, measured on the board) `CORE_CONFIGURATION 1` fixed the port-timer drift
+  (TX/RX follow the system timer within a few ns). The RX glue clock-domain fix removed the corrupt
+  records. Writing 0x034/0x038 steers the whole timer chain (x1.000097 for +100 ppm). TX timestamps
+  are correct. 42.8 h of uptime without a crash.
 
-**Not done**
-* Nothing was compiled or simulated in this session. The kernel patches apply cleanly to the files
-  of the commit your card runs (checked with `git apply --check` on copies), but have not been built.
-* TX timestamps were not separately measured yet (they use the same port timers, so they should be
-  fixed together with the RX ones; ptp4l in F5 exercises both).
+**Still open / not proven**
+* **Source of the leaked RX records** (about 1 per 70-100 s; patch 0003 cleans them up). Suspected:
+  line-coding errors on the 10G link (`rx_bad_code` 20-98/min, sporadic `rx_framing_err`), i.e. SFP
+  module, cable or partner port. Not yet isolated; resyncs often come in pairs exactly 1.000 s apart
+  (see Part J), which hints at a 1 Hz periodic frame.
+* **The original "crash after about 12 h"**: never reproduced since the fixes; the cause is not
+  identified. Part G stays in place.
+* Link-loss oops in `axienet_pcs_get_state` (XXV 0x40C) with no SFP signal; AD9528 SPI probe error -5.
