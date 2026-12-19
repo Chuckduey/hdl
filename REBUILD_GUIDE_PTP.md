@@ -20,7 +20,7 @@ something you replace with your own value.
 | 1 | **Port timers ran at x0.625** (the driver told them their clock was 4 ns, but the MAC clock is 6.4 ns) | `ptp_regs.py`: TX/RX ran x0.6250; after writing 6.4 ns they ran x1.0000 | Kernel patch 0001 + `xlnx,port-period-ps = <6400>` in the device tree | kernel + DTB |
 | 2 | **Port timers drift against the system timer** (4.6 ppm TX, 8.5 ppm RX, never re-synchronised) | `ptp_regs.py` after the period fix: offset kept growing, e.g. -23 us, -47 us, -70 us every 5 s | The timer-syncer IP was built with `CORE_CONFIGURATION 0` (port timers free-run). AMD's reference uses `1` + `RESYNC_CLK_PERIOD 6400` | **new bitstream** |
 | 3 | **RX timestamp records were corrupted / out of step** (FIFO slowly filled up with stale records, words shifted) | RX-ts FIFO grew ~0.5 % of frames and ended up full (2048 words = 13 s of lag) | My RX glue ran on `rx_clk_out`, but PG210 says `rx_ptp_tstamp_*` belong to the `rx_core_clk` domain (= `tx_clk_out` in this design). Sampling a strobe in the wrong, asynchronous clock domain loses/duplicates it | **new bitstream** (+ kernel patch 0002 as a safety net) |
-| 4 | **Stale RX timestamp records** (a frame the MAC timestamps but never delivers leaves one 12-byte record behind; every later frame then gets an older frame's timestamp, lag grows to seconds over hours) | `fifo_dump.py watch`: `RDFO` stuck at 510-1332 words; `hwts_check.py rx`: `sw-hw` 3-5 s | Kernel patch 0003: after 5 ms of RX idle the FIFO is reset if it still holds words (`dmesg`: `RX timestamp FIFO resync: dropped 3 stale word(s)`) | kernel |
+| 4 | **Stale RX timestamp records** (a frame the MAC timestamps but never delivers leaves one 12-byte record behind; every later frame then gets an older frame's timestamp) | `fifo_dump.py watch`: `RDFO` stuck at 510-1332 words; `hwts_check.py rx`: `sw-hw` 3-5 s. With traffic flowing, patch 0003 never sees an idle gap: 8 times in 8.5 h a Sync inherited a stale record and ptp4l slewed the clock by up to 4.5 ms (Part J2) | Kernel patch 0003 resets the FIFO after 5 ms of RX idle. Kernel patch 0004, while a frame is being completed, drops any older record still queued and keeps the newest (`dmesg`: `dropped N stale record(s) under load`). 0004 is written, not yet built | kernel |
 | 5 | **ptp4l could not steer the clock** (offset grew about 470 ns every second, servo never locked). `ptp_xilinx.c` with `xlnx,timer-syncer-1588-2.0` writes the frequency adjustment to period registers 0x130/0x134, which do not exist in this IP; the live system-timer period is at 0x034/0x038 | `ptp_regs.py --sys-ppm 100`: writing 0x034/0x038 made sys, tx and rx all run x1.000097-x1.000099; 0x130/0x134 read 0 | DT compatible `xlnx,timer-syncer-1588-3.0` in `sfp10g.dtso` (the driver then uses 0x034/0x038) | **DTB only** |
 
 Also found while reading the driver: it busy-waits **up to 1 second per frame** inside
@@ -54,6 +54,7 @@ All paths are relative to the repo root (`C:\fpga_work\ADI_HDL`, on Linux wherev
 | `DeviceTreeBoot/sfp10g.dtso` | Adds `xlnx,port-period-ps = <6400>;` to the PTP timer node; PTP timer `compatible` is `xlnx,timer-syncer-1588-3.0` (**required**, see problem 5); DMA node has **no** `xlnx,include-dre` |
 | `DeviceTreeBoot/kernel_patches/0001-...patch` | `ptp_xilinx.c`: port timers get their own period (from the new DT property) instead of the 4 ns of the 250 MHz timer clock |
 | `DeviceTreeBoot/kernel_patches/0003-...patch` | `xilinx_axienet_main.c/.h`: self-healing RX timestamp FIFO. A frame the MAC timestamps but never delivers leaves one stale record behind, and every later frame then gets an older frame's timestamp (measured: 170 stale records = 3-5 s error, growing for hours). After 5 ms of RX idle the FIFO is reset, so any stale record is dropped |
+| `DeviceTreeBoot/kernel_patches/0004-...patch` | `xilinx_axienet_main.c`: same leak, but while traffic is flowing (the idle reset never runs). If the FIFO already holds 2 or more records when a frame completes, the older ones are dropped and the frame keeps the newest. Stops one stale record from slewing ptp4l (measured: up to 4.5 ms, about 10 s to settle) |
 | `DeviceTreeBoot/kernel_patches/0002-...patch` | `xilinx_axienet_main.c`: bounded (100 us) polling instead of up to 1 s; exactly one 12-byte record per frame; a record is validated (pad word 0, ns < 1e9) and the FIFO is re-synchronised instead of delivering a wrong timestamp; rate-limited error messages |
 | `ZCU102-PTP/ptp_regs.py`, `fifo_dump.py` | Register reads now use real 32-bit accesses (the old 4-byte slice read twice on aarch64 and *popped two FIFO words per read*) |
 | `ZCU102-PTP/soak_logger.py` | New. One-line-per-30-s health log that survives a crash |
@@ -296,13 +297,14 @@ git fetch origin 4b2e305bc4964aedcb2fc9f4eadf2fe4046f3b82
 git checkout 4b2e305bc4964aedcb2fc9f4eadf2fe4046f3b82
 ```
 
-### D3. Apply the three patches (0001, 0002, 0003)
+### D3. Apply the four patches (0001, 0002, 0003, 0004)
 
 ```bash
 P=~/ADI_HDL/DeviceTreeBoot/kernel_patches
 git apply --check $P/0001-*.patch  &&  git apply $P/0001-*.patch
 git apply --check $P/0002-*.patch  &&  git apply $P/0002-*.patch
-git apply --check $P/0003-*.patch  &&  git apply $P/0003-*.patch      # RX timestamp FIFO self-healing
+git apply --check $P/0003-*.patch  &&  git apply $P/0003-*.patch      # RX timestamp FIFO self-healing (idle)
+git apply --check $P/0004-*.patch  &&  git apply $P/0004-*.patch      # drop stale RX timestamps under load
 git status --short            # should show 3 modified files: ptp_xilinx.c, ptp_xilinx.h, xilinx_axienet_main.c
 ```
 
@@ -557,8 +559,9 @@ oops happened with the SFP having no signal): `sudo ip link set eth0 down` when 
 | FIFO `RDFO` still creeps up | RX glue still wrong or frames lost between MAC and DMA | Send 5 min of `fifo_dump.py watch` |
 | `bad RX timestamp record` in dmesg | PL glue still emits odd words | Send first 20 lines + `fifo_dump.py dump` (with `eth0` down) |
 | `ptp4l` offset grows ~470 ns/s, never locks | PTP timer compatible is `...-2.0`, adjfine writes to dead registers 0x130/0x134 | Rebuild DTB with `-3.0` (Part C), check with `ptp_regs.py --n 1` that `system period (v3)` moves |
-| `phc-hw`/`sw-hw` grows to seconds, `RDFO` stays above 0 | Patch 0003 not in the running kernel (stale RX records) | Part D3 (all three patches), `dmesg` must show "RX timestamp FIFO resync" lines from time to time |
-| Few `RX timestamp FIFO resync: dropped 3 stale word(s)` per minute | One lost frame between MAC and DMA per event (`mac_stats.py`: `rx_bad_code`/`rx_framing_err` tell if the link is marginal). Harmless for PTP (see Part J) | Reseat/swap SFP module and cable; test another switch port |
+| `phc-hw`/`sw-hw` grows to seconds, `RDFO` stays above 0 | Patch 0003 not in the running kernel (stale RX records) | Part D3 (all four patches), `dmesg` must show "RX timestamp FIFO resync" lines from time to time |
+| Few `RX timestamp FIFO resync: dropped 3 stale word(s)` per minute | One lost frame between MAC and DMA per event (`mac_stats.py`: `rx_bad_code`/`rx_framing_err` tell if the link is marginal). Harmless only while the link goes idle between frames; under steady traffic the next frame inherits the stale timestamp (Part J2) | Reseat/swap SFP module and cable; test another switch port. Patch 0004 drops the extra record at pop time |
+| ptp4l offset spikes by milliseconds for one sample, then the clock takes ~10 s to settle | A Sync popped a stale RX timestamp while traffic was flowing (patch 0003's idle reset never ran) | Rebuild the kernel with patch 0004. After it is in, `dmesg` shows "dropped N stale record(s) under load" instead of the spike |
 | `kernelrelease` does not match `uname -r` | `.scmversion` wrong | D4 |
 | 10G link down, `ethtool eth0` says no link | SFP/cable/partner; note the old no-signal oops | Check module in SFP**0**, cable, partner port; keep `eth0` down while unplugged |
 
@@ -590,14 +593,26 @@ switch as the SFP cable; board runs `ptp_gpio_sync_tool.py`, about 18 minutes of
 
 Real alignment to the grandmaster needs a scope: `emio0` pulse versus the GMR1000 1PPS output.
 
+### J1b. Same port on the new SFP switch (2026-12-18)
+
+The GMR1000 moved to the 1G copper port of a new SFP switch; the board stayed on 10G SFP (`eth0`).
+Short run: offset robust sigma 17.8 ns (3-sigma 53, P1-P99 -40 ... +39), path delay 7281 ns
+(was 7891), frequency -572 ppb with the same ~52 ppb spread. An 8.5 h run, ignoring the 8 stale-timestamp
+hits in J2, sits on the same floor (median 0, robust sigma 19.3 ns, P1-P99 -42 ... +39). The switch
+was the jitter limit. The frequency spread did not change.
+
 ### J2. About the "RX timestamp FIFO resync" messages
 
 * About one every 40-100 s (19 between uptime 1595 s and 3088 s). Each drops exactly 3 words = one
   stale record = one frame the MAC timestamped but did not deliver.
-* They are **harmless for PTP**: none of the 9 resyncs inside the 18 minute ptp4l run produced an
-  offset above 140 ns. A leaked record only matters if a PTP frame arrives within the 5 ms before
-  the idle timer clears it. One exception: in an earlier run a resync at 431.24 s coincided with a
-  single ~100 us bad sample (the servo recovered in ~7 s); this was right after start-up.
+* On a quiet link they are mostly harmless: none of the 9 resyncs inside the 18 minute ptp4l run on
+  the old switch produced an offset above 140 ns. The idle timer only helps when RX actually goes
+  idle. With steady traffic the stale record is popped by the next frame instead, and if that frame
+  is a Sync, ptp4l slews the clock.
+* **Long run, new switch, 2026-12-18 (8.5 h, Sync every 0.25 s):** 8 such hits. Each was a single
+  negative sample (0.6 to 14.8 ms early), the path delay did not move, and the servo then pulled the
+  real clock off by 0.2 to 4.5 ms for 7-12 s. Patch 0004 drops the older record before it is used.
+  It is written and applies on top of 0003; it is not in the running kernel yet.
 * Several come in pairs exactly 1.000 s apart (410.77/411.77, 1903.01/1904.01, 2528.63/2529.63).
   Worth checking which 1 Hz frame this is (`tcpdump -i eth0 -e -n` around such a time).
 * To look for the cause: `sudo python3 mac_stats.py --interval 60 --n 30` and compare the sum of
@@ -658,7 +673,8 @@ If ptp4l on `eth1` shows large offsets or `clockcheck` errors, the cause is the 
   are correct. 42.8 h of uptime without a crash.
 
 **Still open / not proven**
-* **Source of the leaked RX records** (about 1 per 70-100 s; patch 0003 cleans them up). Suspected:
+* **Source of the leaked RX records** (about 1 per 70-100 s; patch 0003 cleans them up only when RX
+  goes idle, patch 0004 when a frame completes with extra records queued). Suspected:
   line-coding errors on the 10G link (`rx_bad_code` 20-98/min, sporadic `rx_framing_err`), i.e. SFP
   module, cable or partner port. Not yet isolated; resyncs often come in pairs exactly 1.000 s apart
   (see Part J), which hints at a 1 Hz periodic frame.

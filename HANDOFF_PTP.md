@@ -7,11 +7,13 @@ Full procedure + results: `REBUILD_GUIDE_PTP.md` (Parts A-J). Status snapshot, o
 improvement/brainstorm list (external reference clock etc.): `PTP_STATUS_20261217.md`. Transcripts of earlier chats are in
 `C:\Users\charduey\.cursor\projects\c-fpga-work-ADI-HDL\agent-transcripts\` (search, do not read linearly).
 
-## STATE (2026-12-17): WORKING
+## STATE (2026-12-18): WORKING, one kernel patch not yet built
 * 10G link up (10 Gb/s full), ping/TCP/SSH work. PHC `/dev/ptp0` = PL timer (`ethtool -T eth0`).
 * TX and RX hardware timestamps correct; port timers follow the system timer (CORE_CONFIGURATION 1).
-* `ptp4l -s -m -i eth0 --domainNumber=19` locks to a MasterClock GMR1000 (same switch): offset robust
-  sigma about 46 ns, mean 0, freq about -347 ppb, path delay 7.89 us; phc2sys sigma 27 ns.
+* `ptp4l -s -m -i eth0 --domainNumber=19` locks to a MasterClock GMR1000. Old switch: offset robust
+  sigma about 46 ns, path delay 7.89 us. New SFP switch (GM on its 1G copper port, board still on 10G):
+  robust sigma about 18 ns, path delay 7.28 us, frequency spread still ~52 ppb. Details in
+  `PTP_STATUS_20261217.md` section 1.3.
   `ZCU102-PTP/ptp_gpio_sync_tool.py` works (GPIO edge error 0.6 us = software latency).
 * Uptime test: 42.8 h without a crash (the original "crash after about 12 h" is not explained, not reproduced).
 
@@ -22,7 +24,11 @@ improvement/brainstorm list (external reference clock etc.): `PTP_STATUS_2026121
    hardens the driver (100 us bounded polls instead of 1 s, record validation, resync).
 4. Stale RX timestamp records (leak of about 1 record per 40-100 s) made timestamps lag by seconds over hours
    -> kernel patch 0003 (reset the FIFO after 5 ms RX idle if words remain; dmesg
-   `RX timestamp FIFO resync: dropped 3 stale word(s)`).
+   `RX timestamp FIFO resync: dropped 3 stale word(s)`). 0003 does not run while traffic keeps RX busy:
+   the next frame inherits the stale record. Measured 2026-12-18, 8 times in 8.5 h, PHC slewed by up to
+   4.5 ms for ~10 s. Kernel patch 0004 drops older records when a frame completes with 2+ records queued.
+   Written and `git apply --check` passed on top of 0003. NOT in the running kernel yet (rebuild Part D,
+   now 0001-0004; no FPGA or DTB change).
 5. ptp4l could not steer the clock (offset +470 ns/s): DT compatible must be `xlnx,timer-syncer-1588-3.0` so the
    driver writes the system period to 0x034/0x038 (the 0x130/0x134 of `-2.0` do not exist in this IP). Proven with
    `ptp_regs.py --sys-ppm 100` (x1.000097 on sys/tx/rx).
@@ -32,9 +38,9 @@ Also: `xlnx,include-dre` must NOT be in the DMA node (TCP data fails). Always `r
 ## Open items
 * Source of the leaked RX records (suspect: line-coding errors `rx_bad_code` 20-98/min on the 10G link: SFP module/cable/
   partner port; resyncs often come in pairs exactly 1.000 s apart -> a 1 Hz frame?). Tools: `ZCU102-PTP/mac_stats.py`.
-  Harmless for PTP so far (no offset above 140 ns in 9 resyncs inside an 18 min run).
+  Not harmless under load (see patch 0004 above). Rebuild the kernel before the next long PTP run.
 * Optical vs copper DONE (guide Part J3): `eth1` = PS GEM3 RJ45 (`/dev/ptp1`). Offset robust sigma 44.5 ns (copper) vs 46.0 ns
-  (optical): no real difference, both at a ~45 ns floor, so the limit is upstream (switch / GM / servo). Next: direct GM link,
+  (optical) on the old switch. The new switch then took the 10G port to ~18 ns, so the old floor was the switch. Next: direct GM link,
   quiet network, hardware 1PPS out/in, external 10/100 MHz reference (see `PTP_STATUS_20261217.md`).
 * The 12 h crash cause is unknown; `ZCU102-PTP/soak_logger.py` + guide Part G keep logging.
 * Kernel oops in `axienet_pcs_get_state` (XXV 0x40C) when SFP has no signal; keep eth0 down without a cable.

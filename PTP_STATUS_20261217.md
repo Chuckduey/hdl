@@ -1,4 +1,4 @@
-# ZCU102 + AD9083 EVB: PTP status, 2026-12-17 (and ideas for next week)
+# ZCU102 + AD9083 EVB: PTP status, 2026-12-17 (updated 2026-12-18)
 
 Companion documents: `REBUILD_GUIDE_PTP.md` (how to build and test everything, Parts A-J),
 `HANDOFF_PTP.md` (state for a new chat). This file is the status snapshot and the improvement list.
@@ -14,7 +14,7 @@ Companion documents: `REBUILD_GUIDE_PTP.md` (how to build and test everything, P
 | 10G link on SFP0 (`eth0`, Xilinx 10G/25G Ethernet in the PL) | Up at 10 Gb/s, ping/TCP/SSH/VNC work |
 | Hardware TX and RX timestamps (`eth0`) | Correct. Port timers run at the system-timer rate and follow it within a few ns |
 | `ptp4l` frequency control (`eth0`) | Works since DT compatible `xlnx,timer-syncer-1588-3.0` (the old `-2.0` wrote the frequency to registers that do not exist) |
-| Stale RX timestamp records | Cleaned up by kernel patch 0003 (about 1 leaked record per 40-100 s, dmesg "RX timestamp FIFO resync"); harmless for PTP so far |
+| Stale RX timestamp records | Patch 0003 clears them only after 5 ms of RX idle. Under steady traffic the next frame inherits the stale timestamp: 8 times in 8.5 h on 2026-12-18, slewing the PHC by up to 4.5 ms (section 1.3). Patch 0004 drops the older record at pop time; written, not yet built |
 | Stability | 42.8 h uptime test without a crash. The original "crash after about 12 h" is unexplained and not reproduced |
 | GPS grandmaster | MasterClock GMR1000, domain 19, same switch as the board; E2E delay mechanism, two-step |
 | `ptp_gpio_sync_tool.py` | Works on both `eth0` and `eth1` |
@@ -56,29 +56,67 @@ How to read it:
 
 | Item | Notes |
 |------|-------|
-| Leaked RX timestamp records (about 1 per 40-100 s) | Cause unknown. Suspect line-coding errors on the 10G link (`rx_bad_code` 20-98/min) i.e. SFP module, cable or partner port. Several resyncs come in pairs exactly 1.000 s apart, so a 1 Hz frame may be involved. Harmless for PTP so far (no offset above 140 ns in 9 resyncs). One ~100 us bad sample at 431 s coincided with a resync (right after start-up) |
+| Leaked RX timestamp records (about 1 per 40-100 s) | Cause unknown. Suspect line-coding errors on the 10G link (`rx_bad_code` 20-98/min) i.e. SFP module, cable or partner port. Several resyncs come in pairs exactly 1.000 s apart, so a 1 Hz frame may be involved. Not harmless under load: see section 1.3. Patch 0004 is the driver-side fix |
 | Original 12 h crash | Not reproduced, not explained. Soak logger and crash capture (guide Part G) stay in place |
 | Link-loss oops (`axienet_pcs_get_state`, XXV 0x40C) with no SFP signal | Not root-caused; keep `eth0` down while the cable is unplugged |
 | AD9528 SPI probe error -5 at boot | Unrelated so far |
 | `ntpd` warning from the sync tool | Check `systemctl is-active ntp chrony ntpsec`; stop whichever is running during a test |
 | Repository | `C:\fpga_work\tmp_k` scratch copy (delete only with approval); old `zcu102_10g_ptp_setup_guide.md` is superseded |
 
+### 1.3 New SFP switch, and the millisecond jumps (2026-12-18)
+
+The board stayed on 10G SFP (`eth0`). The GMR1000 moved to the 1G copper port of a new SFP switch.
+
+| Quantity | Old switch (section 1.1) | New switch, short run | New switch, 8.5 h, the 8 hits removed |
+|----------|--------------------------|----------------------|----------------------------------------|
+| ptp4l offset, robust sigma | 45.96 ns | 17.79 ns | 19.3 ns |
+| ptp4l offset, P1-P99 | -122 ... +103 ns | -40 ... +39 ns | -42 ... +39 ns |
+| Path delay | 7891 ns | 7281 ns | 7290 ns |
+| Frequency spread, robust sigma | 55 ppb | 52 ppb | (same order) |
+
+The switch was the jitter limit: about 2.6x lower offset noise, and a shorter path delay. The frequency spread did not move, so that part is the oscillator and the servo, not the network. Files: `ptp_gpio_sync_new_switch2_*_20261217_233422.csv` (short) and `ptp_gpio_sync_new_switch_long_*_20261218_080833.csv` (8.5 h, tool start 08:08:33 local).
+
+The long run also has 8 single-sample hits, about one per hour. Every one is the same shape. The worst, at 15:13:41:
+
+| Time | Offset | Frequency |
+|------|--------|-----------|
+| 15:13:40.5 | -24 ns | -644 ppb |
+| 15:13:40.8 | -14,778,658 ns | -18,227,231 ppb |
+| 15:13:41.1 | +4,548,358 ns | +3,062,467 ppb |
+| ~15:13:53 | back under 1 us | recovered |
+
+The path delay stayed at 7290 ns through the bad sample, so the packet path did not change. All 8 bad samples are negative: the receive timestamp was earlier than the frame arrived. That is a stale RX-timestamp record. The servo's frequency kick is about 1.23 ppb per ns of offset, so -14.8 ms becomes -1.82% for one 0.25 s sync interval and the PHC really does move by about 4.5 ms. phc2sys follows, so the system clock and the software GPIO pulse are off for those 7-12 s too.
+
+| Wall clock | Bad sample | Clock actually pulled to | Back under 1 us |
+|------------|------------|--------------------------|-----------------|
+| 08:53:28 | -2.17 ms | +0.67 ms | 11 s |
+| 09:55:36 | -2.03 ms | +1.07 ms | 12 s |
+| 11:29:42 | -9.29 ms | +2.86 ms | 12 s |
+| 13:10:09 | -0.63 ms | +0.19 ms | 7 s |
+| 13:23:35 | -5.87 ms | +1.81 ms | 12 s |
+| 13:59:37 | -6.30 ms | +1.94 ms | 11 s |
+| 14:39:59 | -1.72 ms | +0.70 ms | 12 s |
+| 15:13:41 | -14.78 ms | +4.55 ms | 12 s |
+
+Patch 0003 never sees these, because it resets the FIFO only after 5 ms with no completed frame. With traffic flowing, the next frame pops the stale record. Patch 0004 (`DeviceTreeBoot/kernel_patches/0004-xilinx_axienet-drop-stale-10G-RX-timestamps-under-load.patch`) reads the FIFO occupancy when a frame completes and, if two or more 3-word records are queued, drops the older ones and keeps the newest. It applies on top of 0003 (`git apply --check` passed on the patched driver). It is not in the running kernel yet: rebuild with guide Part D, which now applies 0001-0004. No FPGA or device tree change. After it is in, `dmesg` should show `dropped N stale record(s) under load` and these spikes should stop. Swapping the SFP module and cable still matters; it cuts how often a record is leaked.
+
 ---------------------------------------------------------------------------------------------
 
 ## 2. Things we can change outside the board, and what they might give
 
-Because both ports sit at the same ~45 ns floor, the first suspects are upstream. The expected gains
+Section 1.3 supersedes the "~45 ns floor" below for the 10G port: a different switch already got it to
+about 18 ns. The rows are still the list of what to try next. The expected gains
 below are my **estimates from general PTP experience, not measurements on this setup**; each row says how to
 measure it. Order = suggested order of trying (cheap and informative first).
 
 | # | Change | What it attacks | Expected effect | Effort | How to measure |
 |---|--------|-----------------|-----------------|--------|----------------|
-| 2.1 | **Connect the GMR1000 directly to the board** (no switch). Use GM copper to `eth1`; for the 10G port a GM SFP port or media converter if available | Switch queuing/residence-time noise (the largest suspect) and a store-and-forward delay in the path | Possibly large: the floor could drop from about 45 ns to the 10 ns class. Biggest single unknown; the quickest way to learn whether the switch is the limit | 5 min, one cable | Same `ptp_gpio_sync_tool.py` run, compare robust sigma and path delay (should fall to a few hundred ns) |
+| 2.1 | **Connect the GMR1000 directly to the board** (no switch). Use GM copper to `eth1`; for the 10G port a GM SFP port or media converter if available | Whatever delay variation the new switch still adds | The new switch already took the 10G port from 46 ns to 18 ns (section 1.3). A direct link shows whether this switch is still the limit | 5 min, one cable | Same `ptp_gpio_sync_tool.py` run, compare robust sigma and path delay |
 | 2.2 | **Quiet the network** during a run: unplug or stop VNC, WinSCP, other PCs, the Raspberry Pi UDP traffic. Optionally put the board and GM on their own VLAN/switch | Queuing behind other traffic, which adds delay variation | Moderate if traffic is currently in the path; zero if the switch is already idle. Useful as a control for 2.1 | 5 min | Compare an idle run with a run while copying a large file; look at the spread of path delay and offset |
 | 2.3 | **Use a PTP-aware switch** (transparent clock, or boundary clock) or a switch with low, constant latency; keep PTP traffic in the highest priority queue (DSCP 56 / VLAN PCP 7 for Sync/Delay_Req) | Residence-time variation inside the switch | Moderate to large if the current switch is not PTP-aware. The GM and ptp4l must use a matching profile (E2E TC vs P2P TC) | Switch change, config | Same tool run; compare with 2.1 as the reference (a direct link is the best-case limit) |
 | 2.4 | **Raise the GM Sync rate** (for example logSyncInterval -3 = 8 per second, and a matching Delay_Req rate) | Servo noise: more samples per second averaged, lower frequency noise | Roughly proportional to 1/sqrt(rate) in the averaged noise, so 8x rate maybe 2-3x lower jitter, if the noise is random and not systematic. Check what the GM sends now (`tcpdump -i eth0 -n udp port 319`, count Sync per second) | GM setting | Same tool run |
 | 2.5 | **GM health and settings**: GPS lock, antenna placement and cable, accuracy/clockClass in `pmc -u -b 0 'GET PARENT_DATA_SET'`, one-step versus two-step, GM firmware, GM's own timestamp resolution (data sheet) | The grandmaster's own phase noise; if the GM lost lock the board would follow its drift | Small if it is already well locked; the GM spec bounds the achievable result | Look and read | `pmc`; GM web page; data sheet |
-| 2.6 | **Fix the 10G line errors**: reseat, clean and swap the SFP module; try a DAC cable instead of two transceivers and fibre; another switch port; check the switch port counters | The `rx_bad_code` / `rx_framing_err` errors that probably cause the leaked RX timestamp records | Would stop the resyncs; small effect on sync accuracy (already harmless) but removes the main stability suspect | 30 min | `mac_stats.py --interval 60 --n 30`: `rx_bad_code` should fall to 0 and the dmesg resyncs should stop |
+| 2.6 | **Fix the 10G line errors**: reseat, clean and swap the SFP module; try a DAC cable instead of two transceivers and fibre; another switch port; check the switch port counters | The `rx_bad_code` / `rx_framing_err` errors that probably cause the leaked RX timestamp records | Fewer leaked records. Patch 0004 makes a leftover record harmless to PTP; this removes the leak itself | 30 min | `mac_stats.py --interval 60 --n 30`: `rx_bad_code` should fall to 0 and the dmesg resyncs should stop |
 | 2.7 | **Calibrate static asymmetry** with a real 1PPS comparison: GM 1PPS versus the board's pulse on a scope (or a time-interval counter). Enter the result as `delayAsymmetry` (and, if needed, `egressLatency`/`ingressLatency`) in the ptp4l config | A constant offset that ptp4l cannot see: unequal delay in the two directions (switch, PHY, cable, SFP) | This is a mean error, independent of jitter. Could be tens to hundreds of ns, and is the only way to know. 1PPS-versus-1PPS is the true accuracy figure | Needs a scope, 1-2 h | Scope: board pulse minus GM pulse |
 | 2.8 | **Servo and filter tuning** (configuration only, not hardware): lower `pi_proportional_const` and `pi_integral_const`, `delay_filter moving_median` with a larger `delay_filter_length`, higher `summary_interval` only for display | Making the PHC follow noise less (see the note in 1.1) | Might reduce the PHC's real jitter while keeping the lock; the reported ptp4l offset (measurement noise) will not necessarily look better. Needs the scope measurement from 2.7 to judge | 1 h | Scope jitter of the board pulse versus GM pulse, before and after |
 | 2.9 | **Thermal and power stability** of the board: fixed fan/airflow, enclosure, steady supply | Oscillator wander (the PHC frequency is -350..-400 ppb and changes slowly) | Small at 1 s update rates; larger for holdover | Easy | Long run, look at `Frequency Adjustment` over hours |

@@ -1,0 +1,98 @@
+From: ZCU102 PTP <zcu102-ptp@example.invalid>
+Date: Fri, 18 Dec 2026 10:20:00 -0700
+Subject: [PATCH] xilinx_axienet: drop stale 10G RX timestamps while traffic flows
+
+The idle-timer reset only runs after 5 ms with no completed frame. While
+traffic keeps the RX NAPI poll running, a timestamp record left behind by
+a frame the MAC never delivered is popped for the next frame. On the
+board that hit a Sync 8 times in 8.5 h: the sample was milliseconds
+early and ptp4l slewed the PHC by up to 4.5 ms for about 10 s.
+
+The record is pushed at start-of-packet, so the completing frame's own
+record is already queued behind any stale one. If the FIFO holds two or
+more records, discard the older ones and stamp the skb with the newest.
+---
+diff --git a/drivers/net/ethernet/xilinx/xilinx_axienet_main.c b/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
+index 972e95a..3c330ba 100644
+--- a/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
++++ b/drivers/net/ethernet/xilinx/xilinx_axienet_main.c
+@@ -78,6 +78,9 @@
+ #define NS_PER_SEC              1000000000ULL /* Nanoseconds per second */
+ /* RX timestamp record from the 10G PL glue: {ns, sec[31:0], 0} = 3 words */
+ #define AXIENET_RXTS_REC_BYTES	12
++#define AXIENET_RXTS_REC_WORDS	(AXIENET_RXTS_REC_BYTES / 4)
++/* More than this many stale records means the FIFO is wedged: reset it. */
++#define AXIENET_RXTS_MAX_STALE	64
+ 
+ #define	DELAY_1MS	1	/* 1 msecs delay*/
+ 
+@@ -1296,7 +1299,7 @@ static void __axienet_rx_hwtstamp(struct axienet_local *lp,
+ 				  struct sk_buff *skb)
+ {
+ 	static unsigned long last_flush;
+-	u32 sec = 0, nsec = 0, pad, val, len, n;
++	u32 sec = 0, nsec = 0, pad, val, len, n, dropped = 0, occ;
+ 	u64 time64;
+ 	int err = 0;
+ 	struct skb_shared_hwtstamps *shhwtstamps = skb_hwtstamps(skb);
+@@ -1312,6 +1315,58 @@ static void __axienet_rx_hwtstamp(struct axienet_local *lp,
+ 	if (!val)
+ 		return;
+ 
++	/*
++	 * Patch 0003 resets this FIFO only after RX has been idle for 5 ms.
++	 * With traffic flowing there is no idle gap, so a record left by a
++	 * frame the MAC timestamped but never delivered is popped for the
++	 * NEXT frame. That frame then carries a timestamp milliseconds too
++	 * old (measured: 8 times in 8.5 h, once a Sync, and ptp4l slewed the
++	 * PHC by up to 4.5 ms).
++	 *
++	 * The timestamp is pushed at start-of-packet, so when this frame's
++	 * DMA completion runs its own record is already queued behind any
++	 * stale one. RDFO counts 32-bit words and a record is 3 words, so
++	 * occupancy of 6 or more means a stale record sits in front of the
++	 * current one. Drop the older records and keep the newest. RLR is
++	 * read only for a record we have decided to discard: reading it pops
++	 * that packet's length.
++	 */
++	dropped = 0;
++	while (dropped < AXIENET_RXTS_MAX_STALE) {
++		occ = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RFO);
++		if (occ < 2 * AXIENET_RXTS_REC_WORDS)
++			break;
++		len = axienet_rxts_ior(lp, XAXIFIFO_TXTS_RLR) &
++				XAXIFIFO_TXTS_RXFD_MASK;
++		if (len != AXIENET_RXTS_REC_BYTES) {
++			axienet_rxts_iow(lp, XAXIFIFO_TXTS_RDFR,
++					 XAXIFIFO_TXTS_RESET_MASK);
++			axienet_rxts_iow(lp, XAXIFIFO_TXTS_SRR,
++					 XAXIFIFO_TXTS_RESET_MASK);
++			net_err_ratelimited("%s: %s: stale RX timestamp length %u, FIFO reset\n",
++					    netdev_name(lp->ndev), __func__, len);
++			return;
++		}
++		n = AXIENET_RXTS_REC_WORDS;
++		while (n--)
++			axienet_rxts_ior(lp, XAXIFIFO_TXTS_RXFD);
++		dropped++;
++	}
++	if (axienet_rxts_ior(lp, XAXIFIFO_TXTS_RFO) >=
++	    2 * AXIENET_RXTS_REC_WORDS) {
++		axienet_rxts_iow(lp, XAXIFIFO_TXTS_RDFR,
++				 XAXIFIFO_TXTS_RESET_MASK);
++		axienet_rxts_iow(lp, XAXIFIFO_TXTS_SRR,
++				 XAXIFIFO_TXTS_RESET_MASK);
++		net_err_ratelimited("%s: %s: %u stale RX timestamp records, FIFO reset\n",
++				    netdev_name(lp->ndev), __func__, dropped);
++		return;
++	}
++	if (dropped)
++		dev_info_ratelimited(lp->dev,
++				     "RX timestamp FIFO: dropped %u stale record(s) under load\n",
++				     dropped);
++
+ 	/*
+ 	 * The record is written by the PL glue in one burst, so it is complete
+ 	 * within a few clocks.  This runs in NAPI/softirq context: never
+-- 
+2.47.1.windows.2
