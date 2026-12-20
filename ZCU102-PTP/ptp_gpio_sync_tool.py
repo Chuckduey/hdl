@@ -107,6 +107,8 @@ import time
 from datetime import datetime
 
 # Example: "ptp4l[5374.018]: master offset         -9 s2 freq  +14457 path delay       795"
+# Servo state: s0 unlocked, s1 stepping, s2 locked, s3 locked-stable.
+# s3 is a later linuxptp state and is still locked.
 LINE_RE = re.compile(
     r"master offset\s+(?P<offset>[+-]?\d+)\s+"
     r"s(?P<state>\d)\s+"
@@ -928,7 +930,7 @@ def main():
                         st = int(m["state"])
                         latest_phc = int(m["offset"])
                         # Only keep phc2sys samples once ptp4l itself is past warm-up.
-                        if st == 2 and data["offset"]:
+                        if st >= 2 and data["offset"]:
                             data["phc"].append(latest_phc)
                             phc_rows.append((round(t - t_start, 3), latest_phc, st,
                                              int(m["freq"])))
@@ -944,7 +946,7 @@ def main():
                             last_line = line
                     else:
                         state = int(m["state"])
-                        if state != 2:
+                        if state < 2:
                             t_lock = None
                             discarded += 1
                         else:
@@ -1011,7 +1013,7 @@ def main():
                     status = ("ptp4l is printing rms summaries, not samples: add "
                               "'summary_interval -7' to the ptp4l config")
                 elif t_lock is None:
-                    status = f"waiting for servo lock (s2)...  {elapsed:.0f}s"
+                    status = f"waiting for servo lock (s2/s3)...  {elapsed:.0f}s"
                 else:
                     status = f"warming up, {max(0, args.warmup - (time.monotonic() - t_lock)):.0f}s left"
             else:
