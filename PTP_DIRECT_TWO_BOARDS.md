@@ -135,9 +135,31 @@ That is 1 bad sample in 700, which is the "1 in 1k" rate. The floor between jump
 few nanoseconds, so a tighter servo is not the missing piece. The bad sample has to be
 ignored.
 
-On System 1, add a gate. A real sample here is within about ±20 ns, so 500 ns never drops
-a good one. A single outlier is skipped. A real step has to persist for 5 seconds before
-the servo follows it.
+`servo_offset_threshold` does **not** drop that sample. In linuxptp it only decides when
+the printed state changes from `s2` to `s3` (the last N offsets were all below the
+threshold). The PI servo still runs on the outlier. A later run with this file loaded
+(`ptp_direct_*_20261220_164946`, 49 minutes) still has one +71 us sample, and the
+frequency jumped to +75105 ppb on that same sample. The floor stayed at robust sigma
+3.0 ns. The config can stay; it is what produces `s3`. It is not the gate.
+
+The gate is a small linuxptp change, `ZCU102-PTP/linuxptp-ignore-locked-outlier.patch`.
+While the servo is already locked, an offset larger than `servo_offset_threshold` is
+logged and not applied. `servo_num_offset_values` of them in a row are then accepted,
+so a real step still takes effect. Build it from a linuxptp source tree (the patch
+matches current upstream `clock.c`; if `patch` rejects the hunks, the insertion point
+is the line `offset = tmv_to_nanoseconds(c->master_offset);` just above `servo_sample`
+in `clock_synchronize`):
+
+```bash
+patch -p1 < ~/adi_hdl_ptp/ZCU102-PTP/linuxptp-ignore-locked-outlier.patch
+make
+sudo cp "$(which ptp4l)" /usr/sbin/ptp4l.distro
+sudo cp ptp4l /usr/sbin/ptp4l
+ptp4l -v
+```
+
+A skipped sample prints `outlier ignored (1/5)` and the frequency on the next line stays
+near the normal value (about +3700 ppb here), instead of jumping by tens of ppm.
 
 ```bash
 sudo tee /etc/ptp4l-slave.conf >/dev/null << 'EOF'
