@@ -1,0 +1,67 @@
+linuxptp: while locked, do not feed a single huge offset into the PI servo.
+
+servo_offset_threshold only decides when the printed state moves from s2
+(SERVO_LOCKED) to s3 (SERVO_LOCKED_STABLE). servo_sample() still runs on
+the outlier, so one bad hardware timestamp slews the clock.
+
+While the servo is already locked, an offset larger than
+servo_offset_threshold is logged and skipped. servo_num_offset_values
+consecutive outliers are then accepted, so a real step still takes effect.
+The same two config keys are reused. No new option.
+
+Apply from a linuxptp source tree whose clock.c still has the
+"offset = tmv_to_nanoseconds(c->master_offset)" line immediately above
+servo_sample() in clock_synchronize():
+
+    patch -p1 < linuxptp-ignore-locked-outlier.patch
+---
+ clock.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/clock.c b/clock.c
+--- a/clock.c
++++ b/clock.c
+@@ -135,6 +135,7 @@ struct clock {
+ 	UInteger8 clock_class_threshold;
+ 	UInteger8 max_steps_removed;
+ 	enum servo_state servo_state;
++	int outlier_count;
+ 	enum timestamp_type timestamping;
+ 	tmv_t master_offset;
+ 	tmv_t path_delay;
+@@ -1391,6 +1392,7 @@ struct clock *clock_create(enum clock_type type, struct config *config,
+ 		return NULL;
+ 	}
+ 	c->servo_state = SERVO_UNLOCKED;
++	c->outlier_count = 0;
+ 	c->servo_type = servo;
+ 	if (config_get_int(config, NULL, "dataset_comparison") == DS_CMP_G8275) {
+ 		c->dscmp = telecom_dscmp;
+@@ -2119,6 +2121,28 @@ enum servo_state clock_synchronize(struct clock *c, tmv_t ingress, tmv_t origin)
+ 	}
+ 
+ 	offset = tmv_to_nanoseconds(c->master_offset);
++	if ((c->servo_state == SERVO_LOCKED ||
++	     c->servo_state == SERVO_LOCKED_STABLE) &&
++	    servo_offset_threshold(c->servo) &&
++	    llabs(offset) > servo_offset_threshold(c->servo)) {
++		int limit = config_get_int(c->config, NULL,
++					   "servo_num_offset_values");
++
++		c->outlier_count++;
++		if (c->outlier_count < limit) {
++			pr_info("master offset %10" PRId64 " outlier ignored "
++				"(%d/%d) path delay %9" PRId64,
++				offset, c->outlier_count, limit,
++				tmv_to_nanoseconds(c->path_delay));
++			return c->servo_state;
++		}
++		pr_warning("offset %" PRId64 " persisted for %d updates, accepting",
++			   offset, c->outlier_count);
++		c->outlier_count = 0;
++	} else {
++		c->outlier_count = 0;
++	}
+ 	adj = servo_sample(c->servo, offset, tmv_to_nanoseconds(ingress),
+ 			   weight, &state);
+ 	c->servo_state = state;
