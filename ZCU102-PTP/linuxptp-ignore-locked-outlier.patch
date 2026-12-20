@@ -37,7 +37,7 @@ diff --git a/clock.c b/clock.c
  	c->servo_type = servo;
  	if (config_get_int(config, NULL, "dataset_comparison") == DS_CMP_G8275) {
  		c->dscmp = telecom_dscmp;
-@@ -2119,6 +2121,28 @@ enum servo_state clock_synchronize(struct clock *c, tmv_t ingress, tmv_t origin)
+@@ -2119,6 +2121,27 @@ enum servo_state clock_synchronize(struct clock *c, tmv_t ingress, tmv_t origin)
  	}
  
  	offset = tmv_to_nanoseconds(c->master_offset);
