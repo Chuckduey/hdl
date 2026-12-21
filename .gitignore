@@ -132,6 +132,12 @@ linux-*/
 /vivado*.jou
 /vivado*.log
 /vivado*.str
+# Vivado simulator output (xvlog/xelab/xsim and the GUI Run Simulation directory)
+xsim.dir/
+*.sim/
+*.wdb
+xvlog.pb
+xelab.pb
 # Decompiled / captured device trees are reference material, not sources
 DeviceTreeBoot/running.dts
 DeviceTreeBoot/system.dts
