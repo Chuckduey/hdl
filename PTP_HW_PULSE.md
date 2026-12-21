@@ -48,18 +48,33 @@ test -f projects/ad9083_evb/zcu102/ptp_pulse_sched.v && echo SCHEDULER_PRESENT
 `SCHEDULER_PRESENT` must print. `origin` on that machine is
 `~/git/adi_hdl_ptp.git`.
 
-## 2. Build the bitstream (Vivado)
+## 2. Create the Vivado project, then build
 
-This is the same flow as `REBUILD_GUIDE_PTP.md` Part A. Expect 1–3 hours.
-`make clean` deletes the previous project for this board only.
+Close Vivado first if it is open on `ad9083_evb_zcu102.xpr`. Git does not
+carry that project. The copy built on Windows stores `C:/fpga_work/...`,
+which is the `Project 1-311` error (`system.bd`, `system_wrapper.v`,
+`system_top.dcp`). Create the project on this machine, then open it:
+
+```bash
+cd ~/ADI_HDL/projects/ad9083_evb/zcu102
+source /tools/Xilinx/Vivado/2022.2/settings64.sh
+./create_vivado_project.sh
+vivado ad9083_evb_zcu102.xpr &
+```
+
+`create_vivado_project.sh` builds the ADI IP, writes `system.bd` and
+`system_wrapper.v`, and stops before synthesis. In the GUI use
+**Generate Bitstream**. Expect 1–3 hours. The same unattended build is:
 
 ```bash
 cd ~/ADI_HDL/projects/ad9083_evb/zcu102
 source /tools/Xilinx/Vivado/2022.2/settings64.sh
 export ADI_MAX_OOC_JOBS=1
-make clean
 make 2>&1 | tee ~/hdl_build_$(date +%Y%m%d_%H%M).log
 ```
+
+`make` deletes any project already in this directory and creates a new one,
+so run it on its own, or after you are finished with the GUI.
 
 `make` prints one line, `... OK` or `... FAILED`. The real log is
 `ad9083_evb_zcu102_vivado.log` in that directory.
