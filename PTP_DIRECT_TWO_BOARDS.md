@@ -135,31 +135,42 @@ That is 1 bad sample in 700, which is the "1 in 1k" rate. The floor between jump
 few nanoseconds, so a tighter servo is not the missing piece. The bad sample has to be
 ignored.
 
-`servo_offset_threshold` does **not** drop that sample. In linuxptp it only decides when
-the printed state changes from `s2` to `s3` (the last N offsets were all below the
-threshold). The PI servo still runs on the outlier. A later run with this file loaded
-(`ptp_direct_*_20261220_164946`, 49 minutes) still has one +71 us sample, and the
-frequency jumped to +75105 ppb on that same sample. The floor stayed at robust sigma
-3.0 ns. The config can stay; it is what produces `s3`. It is not the gate.
+`servo_offset_threshold` does **not** drop that sample. It only decides when the
+printed state changes from `s2` to `s3`. The PI servo still runs on the outlier.
+`ptp_direct_*_20261220_164946` (49 minutes, this config loaded) still has one +71 us
+sample, and the frequency on that line jumped to +75105 ppb.
 
-The gate is a small linuxptp change, `ZCU102-PTP/linuxptp-ignore-locked-outlier.patch`.
-While the servo is already locked, an offset larger than `servo_offset_threshold` is
-logged and not applied. `servo_num_offset_values` of them in a row are then accepted,
-so a real step still takes effect. Build it from a linuxptp source tree (the patch
-matches current upstream `clock.c`; if `patch` rejects the hunks, the insertion point
-is the line `offset = tmv_to_nanoseconds(c->master_offset);` just above `servo_sample`
-in `clock_synchronize`):
+Current upstream linuxptp already has a spike filter. `linuxptp-ignore-locked-outlier.patch`
+does not apply to that tree (hunk 3 fails). Do not leave a half-applied `clock.c`.
+On the slave board, from the `linuxptp` clone:
 
 ```bash
-patch -p1 < ~/adi_hdl_ptp/ZCU102-PTP/linuxptp-ignore-locked-outlier.patch
+git checkout -- clock.c
+rm -f clock.c.rej
+```
+
+Add these four lines to `/etc/ptp4l-slave.conf` under `[global]`:
+
+```
+popcorn_spike_filter                    1
+popcorn_spike_gate                      10
+popcorn_min_jitter                      20
+popcorn_max_consecutive_spike_rejects   3
+```
+
+A locked offset that jumps by more than `10 * max(jitter, 20 ns)` inside two sync
+intervals is skipped. Normal samples here are within about ±20 ns, so they pass.
+One 71 us sample is skipped. Three in a row are accepted, so a real step still
+tracks. Then build and install that `ptp4l` only:
+
+```bash
 make
 sudo cp "$(which ptp4l)" /usr/sbin/ptp4l.distro
 sudo cp ptp4l /usr/sbin/ptp4l
-ptp4l -v
 ```
 
-A skipped sample prints `outlier ignored (1/5)` and the frequency on the next line stays
-near the normal value (about +3700 ppb here), instead of jumping by tens of ppm.
+A skipped sample prints `popcorn filter: spike suppressed`. The frequency on the
+following offset line stays near +3700 ppb.
 
 ```bash
 sudo tee /etc/ptp4l-slave.conf >/dev/null << 'EOF'
