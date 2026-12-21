@@ -39,6 +39,8 @@ module system_top (
 
   input       [12:0]      gpio_bd_i,
   output      [ 7:0]      gpio_bd_o,
+  // PMOD0 J55 pin 1 (UG1182 table 3-31, FPGA ball A20). Same pulse as DS38.
+  output                  pmod0_pin1,
 
   input                   ref_clk0_p,
   input                   ref_clk0_n,
@@ -92,13 +94,20 @@ module system_top (
   wire                    spi0_miso;
   wire                    spi_miso;
   wire                    spi_mosi;
+  wire                    ptp_hw_pulse;
+  wire                    ptp_hw_pulse_en;
 
   assign gpio_i[94:35] = gpio_o[94:35];
   assign gpio_i[31:21] = gpio_o[31:21];
   assign gpio_i[ 7: 0] = gpio_o[ 7: 0];
 
   assign gpio_i[20: 8] = gpio_bd_i;
-  assign gpio_bd_o = gpio_o[7:0];
+
+  // DS38 is gpio_bd_o[0] (AG14, GPIO_LED_0). Software GPIO owns it until the
+  // scheduler sets pulse_en; then both DS38 and J55.1 follow the pulse.
+  assign gpio_bd_o[7:1] = gpio_o[7:1];
+  assign gpio_bd_o[0]   = ptp_hw_pulse_en ? ptp_hw_pulse : gpio_o[0];
+  assign pmod0_pin1     = ptp_hw_pulse_en & ptp_hw_pulse;
 
   assign spi_csn_adc = spi0_csn[0];
   assign spi_csn_clk = spi0_csn[1];
@@ -190,6 +199,8 @@ module system_top (
     .sfp0_gt_gtx_p (sfp0_gt_gtx_p),
     .sfp0_gt_gtx_n (sfp0_gt_gtx_n),
     .sfp0_gt_grx_p (sfp0_gt_grx_p),
-    .sfp0_gt_grx_n (sfp0_gt_grx_n));
+    .sfp0_gt_grx_n (sfp0_gt_grx_n),
+    .ptp_hw_pulse (ptp_hw_pulse),
+    .ptp_hw_pulse_en (ptp_hw_pulse_en));
 
 endmodule

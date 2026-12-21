@@ -58,4 +58,19 @@ set_property PACKAGE_PIN D1 [get_ports sfp0_gt_grx_n]
 # SFP0_TX_DISABLE: inverted by a transistor on the board, drive HIGH to enable the laser
 set_property -dict {PACKAGE_PIN A12 IOSTANDARD LVCMOS33} [get_ports sfp0_tx_disable]
 
+# PMOD0 J55 pin 1, bank 47, LVCMOS33 (UG1182 table 3-31, net PMOD0_0).
+# DS38 stays on gpio_bd_o[0] (AG14) in zcu102_system_constr.xdc.
+set_property -dict {PACKAGE_PIN A20 IOSTANDARD LVCMOS33 DRIVE 8 SLEW FAST} [get_ports pmod0_pin1]
+
+# Command and status words cross 100 MHz -> 156.25 MHz under a handshake.
+# They are stable for the whole transfer, so they are not timed as data paths.
+foreach ptp_sched_pat {send_ cmd_arm stat_send} {
+  set ptp_sched_cells [get_cells -quiet -hier -filter [format {NAME =~ *ptp_pulse_sched*%s*_reg*} $ptp_sched_pat]]
+  if {$ptp_sched_cells eq ""} {
+    puts "WARNING: ptp_pulse_sched CDC false path matched no cells ($ptp_sched_pat)"
+  } else {
+    set_false_path -from $ptp_sched_cells
+  }
+}
+
 

@@ -24,6 +24,9 @@
 ##                           synchronised into the TX and RX MAC clock domains
 ##                           (CORE_CONFIGURATION 1 = port timers are CONTINUOUSLY
 ##                           re-synchronised to the system timer, PG210)
+##   ptp_pulse_sched_0     : hardware pulse scheduler. Compares tx_tod (port
+##                           time, tracks the PHC) and pulses DS38 + J55.1.
+##                           CPU address 0x84B40000.
 ##
 ## Clock domains
 ##   sys_cpu_clk    (pl_clk0, 100 MHz)    AXI-Lite, FIFOs, DMA lite, DRP clock
@@ -46,7 +49,8 @@ set sfp_src_dir [file normalize [file dirname [info script]]]
 
 add_files -norecurse -fileset sources_1 [list \
   "$sfp_src_dir/sfp10g_ptp_tx_glue.v" \
-  "$sfp_src_dir/sfp10g_ptp_rx_glue.v" ]
+  "$sfp_src_dir/sfp10g_ptp_rx_glue.v" \
+  "$sfp_src_dir/ptp_pulse_sched.v" ]
 update_compile_order -fileset sources_1
 
 ## ---------------------------------------------------------------------------
@@ -325,3 +329,27 @@ ad_connect sys_cpu_resetn axi_sfp_rxts_fifo/s_axi_aresetn
 # interrupts (ps-12/13 are used by the AD9083 JESD / ADC DMA)
 ad_cpu_interrupt ps-14 mb-14 axi_sfp_dma/mm2s_introut
 ad_cpu_interrupt ps-15 mb-15 axi_sfp_dma/s2mm_introut
+
+## ---------------------------------------------------------------------------
+## Hardware pulse scheduler (DS38 and J55 pin 1)
+## ---------------------------------------------------------------------------
+
+create_bd_cell -type module -reference ptp_pulse_sched ptp_pulse_sched_0
+
+ad_connect sfp_core_clk    ptp_pulse_sched_0/tod_clk
+ad_connect sfp_core_resetn ptp_pulse_sched_0/tod_resetn
+ad_connect ptp_1588_timer_syncer_0/tx_tod_ns_0  ptp_pulse_sched_0/tod_ns
+ad_connect ptp_1588_timer_syncer_0/tx_tod_sec_0 ptp_pulse_sched_0/tod_sec
+
+create_bd_port -dir O ptp_hw_pulse
+create_bd_port -dir O ptp_hw_pulse_en
+connect_bd_net [get_bd_pins ptp_pulse_sched_0/pulse] [get_bd_ports ptp_hw_pulse]
+connect_bd_net [get_bd_pins ptp_pulse_sched_0/pulse_en] [get_bd_ports ptp_hw_pulse_en]
+
+if {[get_bd_intf_pins -quiet ptp_pulse_sched_0/s_axi] eq ""} {
+  error "ptp_pulse_sched_0 has no s_axi interface. Interfaces: [get_bd_intf_pins -quiet ptp_pulse_sched_0/*]"
+}
+ad_cpu_interconnect 0x44B40000 ptp_pulse_sched_0
+if {[get_bd_addr_segs -quiet sys_ps8/Data/SEG_data_ptp_pulse_sched_0] eq ""} {
+  error "ptp_pulse_sched_0 was not mapped. Cell segments: [get_bd_addr_segs -quiet -of_objects [get_bd_cells ptp_pulse_sched_0]]"
+}
