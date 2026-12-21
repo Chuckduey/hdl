@@ -119,6 +119,21 @@ module ptp_pulse_sched #(
   reg         rvalid = 1'b0;
   reg  [31:0] rdata  = 32'd0;
 
+  // Declared before the handshake logic. Vivado rejects a use that appears
+  // earlier in the file than the declaration.
+  reg  [1:0]  cmd_phase = CMD_IDLE;
+  reg         cmd_req = 1'b0;
+  reg         cmd_arm = 1'b0;
+  reg         send_bad = 1'b0;
+  reg  [47:0] send_sec = 48'd0;
+  reg  [31:0] send_ns = 32'd0;
+  reg  [31:0] send_period = 32'd0;
+  reg  [15:0] send_count = 16'd0;
+  reg  [31:0] send_width = 32'd0;
+  (* ASYNC_REG = "TRUE" *) reg cmd_ack_meta = 1'b0;
+  (* ASYNC_REG = "TRUE" *) reg cmd_ack_d = 1'b0;
+  reg         cmd_ack_tod = 1'b0;
+
   wire [11:0] awaddr_now = (s_axi_awvalid && s_axi_awready) ? s_axi_awaddr : awaddr_q;
   wire [31:0] wdata_now  = (s_axi_wvalid && s_axi_wready) ? s_axi_wdata : wdata_q;
   wire        wr_commit  = s_axi_aresetn && !bvalid &&
@@ -153,19 +168,6 @@ module ptp_pulse_sched #(
 
   // Command handshake toward the time-of-day domain. send_* is stable before
   // cmd_req rises and stays stable until the TOD side acknowledges.
-  reg  [1:0]  cmd_phase = CMD_IDLE;
-  reg         cmd_req = 1'b0;
-  reg         cmd_arm = 1'b0;
-  reg         send_bad = 1'b0;
-  reg  [47:0] send_sec = 48'd0;
-  reg  [31:0] send_ns = 32'd0;
-  reg  [31:0] send_period = 32'd0;
-  reg  [15:0] send_count = 16'd0;
-  reg  [31:0] send_width = 32'd0;
-
-  (* ASYNC_REG = "TRUE" *) reg cmd_ack_meta = 1'b0;
-  (* ASYNC_REG = "TRUE" *) reg cmd_ack_d = 1'b0;
-
   reg  [31:0] status_q = 32'd0;
   wire        cmd_busy = (cmd_phase != CMD_IDLE);
   wire [31:0] status_rd = {status_q[31:7], cmd_busy, status_q[5:0]};
@@ -267,7 +269,6 @@ module ptp_pulse_sched #(
 
   (* ASYNC_REG = "TRUE" *) reg cmd_req_meta = 1'b0;
   (* ASYNC_REG = "TRUE" *) reg cmd_req_d = 1'b0;
-  reg         cmd_ack_tod = 1'b0;
 
   (* ASYNC_REG = "TRUE" *) reg out_en_meta_t = 1'b0;
   (* ASYNC_REG = "TRUE" *) reg out_en_sync = 1'b0;
@@ -294,6 +295,9 @@ module ptp_pulse_sched #(
   reg         stat_req = 1'b0;
   (* ASYNC_REG = "TRUE" *) reg stat_ack_meta = 1'b0;
   (* ASYNC_REG = "TRUE" *) reg stat_ack_d = 1'b0;
+  (* ASYNC_REG = "TRUE" *) reg stat_req_meta = 1'b0;
+  (* ASYNC_REG = "TRUE" *) reg stat_req_d = 1'b0;
+  reg         stat_ack_axi = 1'b0;
 
   // [31:16] pulses still to start, [5] continuous, [4] param_err,
   // [3] pulse high, [2] time_step, [1] start_past, [0] armed. Bit 6 is
@@ -470,10 +474,6 @@ module ptp_pulse_sched #(
   end
 
   // Status handshake, AXI side. status_q updates only from a stable snapshot.
-  (* ASYNC_REG = "TRUE" *) reg stat_req_meta = 1'b0;
-  (* ASYNC_REG = "TRUE" *) reg stat_req_d = 1'b0;
-  reg         stat_ack_axi = 1'b0;
-
   always @(posedge s_axi_aclk) begin
     if (!s_axi_aresetn) begin
       stat_req_meta <= 1'b0;

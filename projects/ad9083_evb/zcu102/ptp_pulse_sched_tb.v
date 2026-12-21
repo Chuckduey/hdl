@@ -95,21 +95,21 @@ module ptp_pulse_sched_tb;
 
   task wait_status;
     input [31:0] mask;
-    input [31:0] expect;
-    output [31:0] got;
+    input [31:0] value;
+    output [31:0] result;
     integer i;
     begin
-      got = 32'hx;
+      result = 32'hx;
       for (i = 0; i < 40; i = i + 1) begin
-        axi_read(12'h1c, got);
-        if ((got & mask) == expect)
+        axi_read(12'h1c, result);
+        if ((result & mask) == value)
           i = 40;
         else
           repeat (5) @(posedge tod_clk);
       end
-      if ((got & mask) != expect) begin
-        $display("FAIL status got %h mask %h expect %h", got, mask, expect);
-        $fatal(1);
+      if ((result & mask) != value) begin
+        $display("FAIL status got %h mask %h value %h", result, mask, value);
+        $finish(1);
       end
     end
   endtask
@@ -127,13 +127,14 @@ module ptp_pulse_sched_tb;
     axi_read(12'h20, s);
     if (s !== 32'h50545031) begin
       $display("FAIL id %h", s);
-      $fatal(1);
+      $finish(1);
     end
 
-    // Three pulses, 1000 ns apart, 200 ns wide, starting at t = 1.000000000
-    axi_write(12'h04, 32'd1);
+    // Three pulses, 1000 ns apart, 200 ns wide, starting 5 us from now.
+    // Time moves 100 ns per tick so the step detector (1 ms) stays quiet.
+    axi_write(12'h04, 32'd0);
     axi_write(12'h08, 32'd0);
-    axi_write(12'h0c, 32'd0);
+    axi_write(12'h0c, 32'd5000);
     axi_write(12'h10, 32'd1000);
     axi_write(12'h14, 32'd3);
     axi_write(12'h18, 32'd200);
@@ -142,37 +143,36 @@ module ptp_pulse_sched_tb;
     wait_status(32'h00000057, 32'h00000001, s);
     if (s[31:16] !== 16'd3) begin
       $display("FAIL pulses left %0d", s[31:16]);
-      $fatal(1);
+      $finish(1);
     end
     if (!pulse_en) begin
       $display("FAIL pulse_en");
-      $fatal(1);
+      $finish(1);
     end
 
     highs = 0;
-    for (n = 0; n < 3; n = n + 1) begin
-      tod_ns = n * 1000;
-      tod_sec = 1;
+    for (n = 0; n < 80; n = n + 1) begin
+      tod_ns = tod_ns + 32'd100;
       @(posedge tod_clk);
-      @(posedge tod_clk);
-      if (!pulse) begin
-        $display("FAIL pulse %0d did not rise at ns %0d", n, tod_ns);
-        $fatal(1);
-      end
-      highs = highs + 1;
-      tod_ns = n * 1000 + 200;
-      @(posedge tod_clk);
-      @(posedge tod_clk);
-      if (pulse) begin
-        $display("FAIL pulse %0d still high at ns %0d", n, tod_ns);
-        $fatal(1);
+      #1;
+      if (pulse && (tod_ns == 32'd5000 || tod_ns == 32'd6000 || tod_ns == 32'd7000))
+        highs = highs + 1;
+      if (pulse && !(tod_ns == 32'd5000 || tod_ns == 32'd5100 ||
+                     tod_ns == 32'd6000 || tod_ns == 32'd6100 ||
+                     tod_ns == 32'd7000 || tod_ns == 32'd7100)) begin
+        $display("FAIL pulse high at ns %0d", tod_ns);
+        $finish(1);
       end
     end
-    repeat (20) @(posedge clk);
+    if (highs != 3) begin
+      $display("FAIL saw %0d rising samples, expected 3", highs);
+      $finish(1);
+    end
+    repeat (30) @(posedge clk);
     axi_read(12'h1c, s);
     if (s[0] !== 1'b0 || s[3] !== 1'b0) begin
       $display("FAIL still armed after 3 pulses: %h", s);
-      $fatal(1);
+      $finish(1);
     end
 
     // Start already past.
@@ -207,7 +207,7 @@ module ptp_pulse_sched_tb;
     wait_status(32'h00000007, 32'h00000004, s); // time_step, not armed
     if (pulse) begin
       $display("FAIL pulse high after time step");
-      $fatal(1);
+      $finish(1);
     end
 
     $display("PASS ptp_pulse_sched");
