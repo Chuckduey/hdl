@@ -62,15 +62,16 @@ set_property -dict {PACKAGE_PIN A12 IOSTANDARD LVCMOS33} [get_ports sfp0_tx_disa
 # DS38 stays on gpio_bd_o[0] (AG14) in zcu102_system_constr.xdc.
 set_property -dict {PACKAGE_PIN A20 IOSTANDARD LVCMOS33 DRIVE 8 SLEW FAST} [get_ports pmod0_pin1]
 
-# Command and status words cross 100 MHz -> 156.25 MHz under a handshake.
-# They are stable for the whole transfer, so they are not timed as data paths.
-foreach ptp_sched_pat {send_ cmd_arm stat_send} {
-  set ptp_sched_cells [get_cells -quiet -hier -filter [format {NAME =~ *ptp_pulse_sched*%s*_reg*} $ptp_sched_pat]]
-  if {$ptp_sched_cells eq ""} {
-    puts "WARNING: ptp_pulse_sched CDC false path matched no cells ($ptp_sched_pat)"
-  } else {
-    set_false_path -from $ptp_sched_cells
-  }
-}
+# Command and status words cross clk_pl_0 (100 MHz) and sfp_core_clk (156.25 MHz).
+# The wide words are stable for the whole handshake. The single-bit controls
+# go through a 2FF synchronizer. XDC is not Tcl, so each path is its own command.
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/send_*reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/cmd_arm_reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/cmd_req_reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/axi_out_en_reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/stat_ack_axi_reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/stat_send_reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/cmd_ack_tod_reg*}]
+set_false_path -from [get_cells -hier -filter {NAME =~ *ptp_pulse_sched_0/inst/stat_req_reg*}]
 
 
