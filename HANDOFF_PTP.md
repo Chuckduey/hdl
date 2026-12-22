@@ -1,4 +1,7 @@
-# HANDOFF: ZCU102 + AD9083 EVB, 10G SFP0 + IEEE 1588 PTP (open this in a new chat)
+# HANDOFF: ZCU102 + AD9083 EVB, 10G SFP0 + IEEE 1588 PTP (Kuiper line)
+
+The PetaLinux start, with the 2026-12-22 lock result and the file map, is
+`HANDOFF_PETALINUX.md`. This file remains the Kuiper snapshot.
 
 Workspace: `C:\fpga_work\ADI_HDL` (ADI HDL branch `hdl_2022_r2`, Vivado/Vitis 2022.2,
 project `projects/ad9083_evb/zcu102`). Git branch `ptp-10g-work`, remote `ubuntu` =
