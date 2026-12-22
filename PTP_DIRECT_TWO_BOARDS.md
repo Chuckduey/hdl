@@ -54,13 +54,13 @@ On System 1, the same commands with `ipv4.addresses 10.0.0.1/24`.
 The device tree gives both boards the same `eth0` MAC, `02:0a:35:10:90:83`. ptp4l builds its clock
 identity from that MAC (`020a35.fffe.109083`). With two copies of the same identity on the
 cable, each side treats the other's Announce as its own and never locks. Ping still works.
-Set a different MAC on System 2 only:
+Set a different MAC on System 2 only. The profile that holds it must be the
+one that autoconnects. `eth0-linklocal` also binds to `eth0` and will boot
+with the device-tree MAC if it is left on autoconnect:
 
 ```bash
-CON=$(nmcli -g GENERAL.CONNECTION device show eth0)
-sudo nmcli connection modify "$CON" 802-3-ethernet.cloned-mac-address 02:0a:35:10:90:84
-sudo nmcli connection up "$CON"
-ip link show eth0
+cd ~/adi_hdl_ptp/ZCU102-PTP
+sudo ./set_server_eth0_mac.sh
 ```
 
 `link/ether` must show `02:0a:35:10:90:84` on System 2 and `02:0a:35:10:90:83` on System 1.
@@ -75,23 +75,13 @@ ping -c 3 10.0.0.2
 
 ## 3. System 2: grandmaster
 
-`masterOnly 1` stops the best-master election from ever making System 2 a slave.
+`serverOnly 1` stops the best-master election from ever making System 2 a client.
 One file, then run it in its own terminal and leave it running:
 
 ```bash
-sudo tee /etc/ptp4l-master.conf >/dev/null << 'EOF'
-[global]
-domainNumber            19
-masterOnly              1
-time_stamping           hardware
-network_transport       UDPv4
-delay_mechanism         E2E
-slaveOnly               0
-[eth0]
-EOF
-
+sudo cp ~/adi_hdl_ptp/ZCU102-PTP/ptp4l-server.conf /etc/ptp4l-server.conf
 sudo pkill ptp4l; sudo pkill phc2sys
-sudo ptp4l -f /etc/ptp4l-master.conf -m -i eth0
+sudo ptp4l -f /etc/ptp4l-server.conf -m -i eth0
 ```
 
 Pass: a line `port 1 (eth0): ... to MASTER` and no `LISTENING` stuck forever.
@@ -173,21 +163,11 @@ A skipped sample prints `popcorn filter: spike suppressed`. The frequency on the
 following offset line stays near +3700 ppb.
 
 ```bash
-sudo tee /etc/ptp4l-slave.conf >/dev/null << 'EOF'
-[global]
-domainNumber              19
-slaveOnly                 1
-time_stamping             hardware
-network_transport         UDPv4
-delay_mechanism           E2E
-servo_offset_threshold    500
-servo_num_offset_values   5
-[eth0]
-EOF
+sudo cp ~/adi_hdl_ptp/ZCU102-PTP/ptp4l-client.conf /etc/ptp4l-client.conf
 
 sudo pkill ptp4l; sudo pkill phc2sys
 sudo systemctl stop chronyd
-sudo ptp4l -f /etc/ptp4l-slave.conf -m -i eth0
+sudo ptp4l -f /etc/ptp4l-client.conf -m -i eth0
 ```
 
 If ptp4l exits immediately complaining about `servo_offset_threshold`, that linuxptp is
@@ -199,7 +179,7 @@ The sync tool does not read this file unless you pass it through:
 ```bash
 cd ~/adi_hdl_ptp/ZCU102-PTP
 sudo python3 ptp_gpio_sync_tool.py --iface eth0 --domain 19 --prefix ptp_direct --echo \
-  -- -f /etc/ptp4l-slave.conf
+  -- -f /etc/ptp4l-client.conf
 ```
 
 What "better" looks like: offsets stay within a few tens of nanoseconds across a jump that

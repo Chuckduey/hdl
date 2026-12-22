@@ -12,7 +12,7 @@ software GPIO.
 
 | Board | Role | eth0 | Program |
 |-------|------|------|---------|
-| System 2 | grandmaster | 10.0.0.2/24, MAC `02:0a:35:10:90:84` | `ptp_hw_pulse.py --role gm` |
+| System 2 | server | 10.0.0.2/24, MAC `02:0a:35:10:90:84` | `ptp_hw_pulse.py --role server` |
 | System 1 | client | 10.0.0.1/24, MAC `02:0a:35:10:90:83` | `ptp_hw_pulse.py --role client` |
 
 Domain 19, hardware timestamps, two-step, end-to-end. Cable the SFP0 ports
@@ -145,42 +145,35 @@ From the PC, with each board's `eth1` address:
 scp C:\fpga_work\ADI_HDL\ZCU102-PTP\ptp_hw_pulse.py analog@<board>:/home/analog/adi_hdl_ptp/ZCU102-PTP/
 ```
 
-## 6. Config files
+## 6. System 2 MAC, every boot
 
-On System 2:
-
-```bash
-sudo tee /etc/ptp4l-master.conf >/dev/null << 'EOF'
-[global]
-domainNumber            19
-masterOnly              1
-time_stamping           hardware
-network_transport       UDPv4
-delay_mechanism         E2E
-slaveOnly               0
-[eth0]
-EOF
-```
-
-On System 1, keep the popcorn filter that produced the clean direct-link runs:
+The device tree MAC is the same on both boards. System 2 keeps
+`02:0a:35:10:90:84` in the NetworkManager profile named `eth0`. That profile
+was not set to autoconnect, and `eth0-linklocal` was, so a reboot brought
+`eth0` up with the device-tree MAC. On System 2, once:
 
 ```bash
-sudo tee /etc/ptp4l-slave.conf >/dev/null << 'EOF'
-[global]
-domainNumber                            19
-slaveOnly                               1
-time_stamping                           hardware
-network_transport                       UDPv4
-delay_mechanism                         E2E
-popcorn_spike_filter                    1
-popcorn_spike_gate                      10
-popcorn_min_jitter                      20
-popcorn_max_consecutive_spike_rejects   3
-[eth0]
-EOF
+cd ~/adi_hdl_ptp/ZCU102-PTP
+sudo ./set_server_eth0_mac.sh
 ```
 
-## 7. Run
+`ip -br link show eth0` must show `02:0a:35:10:90:84` and `10.0.0.2/24`.
+The setting is on the root filesystem, so a new `BOOT.BIN` does not clear it.
+
+## 7. Config files
+
+`ptp4l` 4.4 warns on `slaveOnly` and `masterOnly`. The files use `clientOnly`
+and `serverOnly`. Copy them from this directory:
+
+```bash
+sudo cp ptp4l-server.conf /etc/ptp4l-server.conf
+sudo cp ptp4l-client.conf /etc/ptp4l-client.conf
+```
+
+System 2 uses the server file. System 1 uses the client file. The client file
+keeps the popcorn filter from the direct-link runs.
+
+## 8. Run
 
 SFP0 linked, `ethtool eth0` showing `10000Mb/s` and `Link detected: yes` on
 both. Probe J55 pin 1 on each board and tie the grounds together. DS38 is
@@ -191,11 +184,12 @@ Stop anything already using the PTP port. On System 2:
 ```bash
 sudo pkill ptp4l; sudo pkill phc2sys
 cd ~/adi_hdl_ptp/ZCU102-PTP
-sudo python3 ptp_hw_pulse.py --role gm
+sudo python3 ptp_hw_pulse.py --role server
 ```
 
 Wait until it prints `armed at PTP second ...`. It also prints ptp4l's
-`to MASTER` line. Do not start phc2sys on the master.
+`to MASTER` line. That word is ptp4l's port state, and this build still
+prints it. Do not start phc2sys on the server.
 
 On System 1:
 

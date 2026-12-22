@@ -4,11 +4,11 @@
 The FPGA compares the timer-syncer time and drives both pins. This program
 only writes the schedule. It does not toggle a GPIO.
 
-System 2, the grandmaster, first:
+System 2, the server, first:
 
-    sudo python3 ptp_hw_pulse.py --role gm
+    sudo python3 ptp_hw_pulse.py --role server
 
-System 1, the client, after the master has reached MASTER:
+System 1, the client, after the server has reached MASTER:
 
     sudo systemctl stop chronyd
     sudo python3 ptp_hw_pulse.py --role client
@@ -162,7 +162,7 @@ def watch(proc, fd, role, ready, stop):
                 line, buf = buf.split(b"\n", 1)
                 text = line.decode("utf-8", "replace")
                 print(text, flush=True)
-                if role == "gm" and MASTER_RE.search(text):
+                if role == "server" and MASTER_RE.search(text):
                     ready.set()
                 elif role == "client":
                     m = LINE_RE.search(text)
@@ -178,14 +178,26 @@ def watch(proc, fd, role, ready, stop):
             ready.set()
 
 
+def default_conf(role):
+    if role == "server":
+        names = ("/etc/ptp4l-server.conf", "/etc/ptp4l-master.conf")
+    else:
+        names = ("/etc/ptp4l-client.conf", "/etc/ptp4l-slave.conf")
+    for path in names:
+        if os.path.isfile(path):
+            return path
+    return names[0]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--role", choices=("gm", "client"), required=True)
+    ap.add_argument("--role", choices=("server", "client", "gm"), required=True,
+                    help="server is System 2; gm is the same role")
     ap.add_argument("--iface", default="eth0")
     ap.add_argument("--ptp", default="/dev/ptp0")
     ap.add_argument("--conf", default=None,
-                    help="ptp4l config (default /etc/ptp4l-master.conf or -slave.conf)")
+                    help="ptp4l config (default /etc/ptp4l-server.conf or -client.conf)")
     ap.add_argument("--base", type=lambda s: int(s, 0), default=BASE)
     ap.add_argument("--period-ns", type=int, default=NS_PER_SEC)
     ap.add_argument("--width-ns", type=int, default=10_000_000,
@@ -200,8 +212,13 @@ def main():
     if os.geteuid() != 0:
         raise SystemExit("Run with sudo (needs /dev/mem and ptp4l).")
 
-    conf = args.conf or ("/etc/ptp4l-master.conf" if args.role == "gm"
-                         else "/etc/ptp4l-slave.conf")
+    if args.role == "gm":
+        args.role = "server"
+    conf = args.conf or default_conf(args.role)
+    text = open(conf).read() if os.path.isfile(conf) else ""
+    if "slaveOnly" in text or "masterOnly" in text:
+        print("config %s still has slaveOnly or masterOnly; ptp4l will warn. "
+              "Use clientOnly and serverOnly." % conf, flush=True)
     sched = Sched(args.base)
     stop = threading.Event()
     ready = threading.Event()
@@ -220,7 +237,7 @@ def main():
         proc, fd = start_ptp4l(conf, args.iface)
         threading.Thread(target=watch, args=(proc, fd, args.role, ready, stop),
                          daemon=True).start()
-        print("waiting for %s ..." % ("MASTER" if args.role == "gm" else "servo lock"),
+        print("waiting for %s ..." % ("server" if args.role == "server" else "servo lock"),
               flush=True)
         while not ready.wait(0.5):
             if proc.poll() is not None:
