@@ -39,7 +39,9 @@
 ##   sfp_rx_clk     (rx_clk_out, 156.25)  recovered RX clock: ONLY the timer
 ##                                        syncer RX port timer and the MAC's
 ##                                        ctl_rx_systemtimerin use it
-##   sfp_ptp_ts_clk (pl_clk1, 250 MHz)    PTP timer (ptp_xilinx.c assumes 4 ns)
+##   sys_250m_clk   (pl_clk1, 250 MHz)    PTP timer (ptp_xilinx.c assumes 4 ns).
+##                                    The carrier already drives this net from
+##                                    pl_clk1. Do not connect that pin again.
 ###############################################################################
 
 ## ---------------------------------------------------------------------------
@@ -249,7 +251,11 @@ ad_connect xxv_ethernet_0/rx_ptp_tstamp_out_0       sfp_ptp_rx_glue/ptp_tsdat
 ## IEEE 1588 timer + time-of-day distribution
 ## ---------------------------------------------------------------------------
 
-# ptp_xilinx.c (ADI linux) hard-codes a 4 ns timer period -> 250 MHz = pl_clk1
+# ptp_xilinx.c (ADI linux) hard-codes a 4 ns timer period -> 250 MHz = pl_clk1.
+# zcu102_system_bd.tcl already connects pl_clk1 to net sys_250m_clk. The AD9083
+# block design disconnects that pin (it drives sys_250m_clk from a clock wizard
+# instead). This project has no AD9083 block, so pl_clk1 stays on sys_250m_clk.
+# connect_bd_net of a new net onto that pin fails with BD 41-72.
 #
 # CORE_CONFIGURATION / RESYNC_CLK_PERIOD follow the AMD reference (PG210,
 # "Software Driver Initialization", step 6, soft XXV Ethernet):
@@ -279,10 +285,9 @@ foreach sfp_p {CORE_CONFIGURATION RESYNC_CLK_PERIOD CORE_MODE NUM_PORTS TIMER_FO
 }
 
 ad_ip_instance proc_sys_reset sfp_ptp_ts_rstgen
-ad_connect sfp_ptp_ts_clk                   sys_ps8/pl_clk1
-ad_connect sfp_ptp_ts_clk                   sfp_ptp_ts_rstgen/slowest_sync_clk
+ad_connect sys_250m_clk                     sfp_ptp_ts_rstgen/slowest_sync_clk
 ad_connect sys_ps8/pl_resetn0               sfp_ptp_ts_rstgen/ext_reset_in
-ad_connect sfp_ptp_ts_clk                   ptp_1588_timer_syncer_0/ts_clk
+ad_connect sys_250m_clk                     ptp_1588_timer_syncer_0/ts_clk
 ad_connect sfp_ptp_ts_rstgen/peripheral_reset ptp_1588_timer_syncer_0/ts_rst
 
 # port-side clocks / resets / clock periods (sampled by the syncer)
