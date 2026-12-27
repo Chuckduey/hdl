@@ -48,6 +48,19 @@
 #include <inttypes.h>
 #include <linux/gpio.h>
 #include <linux/ptp_clock.h>
+#include <linux/version.h>
+
+/* The "...2" ioctls and ptp_sys_offset_extended.clockid arrived in Linux 6.2.
+ * PetaLinux 2022.2 is 5.15: the older ioctl samples CLOCK_REALTIME only. */
+#ifndef PTP_SYS_OFFSET_PRECISE2
+#define PTP_SYS_OFFSET_PRECISE2 PTP_SYS_OFFSET_PRECISE
+#endif
+#ifndef PTP_SYS_OFFSET_EXTENDED2
+#define PTP_SYS_OFFSET_EXTENDED2 PTP_SYS_OFFSET_EXTENDED
+#endif
+#ifndef PTP_SYS_OFFSET2
+#define PTP_SYS_OFFSET2 PTP_SYS_OFFSET
+#endif
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -418,7 +431,12 @@ static int measure(meas_t *m)
         struct ptp_sys_offset_extended e;
         memset(&e, 0, sizeof e);
         e.n_samples = o.samples;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
         e.clockid = sysclk;
+#else
+        if (sysclk != CLOCK_REALTIME)
+            return -1;
+#endif
         if (ioctl2(PTP_SYS_OFFSET_EXTENDED2, PTP_SYS_OFFSET_EXTENDED, &e) < 0) return -1;
         int64_t win[PTP_MAX_SAMPLES], off[PTP_MAX_SAMPLES];
         for (unsigned i = 0; i < e.n_samples; i++) {
